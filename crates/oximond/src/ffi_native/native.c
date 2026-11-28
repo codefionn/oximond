@@ -1,4 +1,18 @@
+/* macOS puts libffi's headers under <ffi/ffi.h> in the SDK, while Linux and
+ * custom installs expose <ffi.h> at the include root. */
+#if defined(__has_include)
+#if __has_include(<ffi.h>)
 #include <ffi.h>
+#elif __has_include(<ffi/ffi.h>)
+#include <ffi/ffi.h>
+#else
+#include <ffi.h>
+#endif
+#elif defined(__APPLE__)
+#include <ffi/ffi.h>
+#else
+#include <ffi.h>
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <stddef.h>
