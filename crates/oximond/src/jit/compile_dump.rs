@@ -11,6 +11,7 @@
 
 use super::{OptimizationTier, TraceCompileError, TraceCompileOptions};
 use crate::compat::TracingOptFlags;
+use crate::jit_ir::codec;
 use crate::jit_ir::trace::{TraceIr, TreeMember};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -110,7 +111,7 @@ pub(crate) fn write(
                 .collect()
         }),
     };
-    let Ok(bytes) = bincode::serialize(&job) else {
+    let Ok(bytes) = codec::encode_fixed(&job) else {
         return;
     };
     if let Ok(mut file) = sink.lock() {
@@ -136,10 +137,7 @@ pub fn read(path: &Path) -> std::io::Result<Vec<DumpedJob>> {
         }
         let mut bytes = vec![0_u8; u64::from_le_bytes(length) as usize];
         reader.read_exact(&mut bytes)?;
-        jobs.push(
-            bincode::deserialize(&bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-        );
+        jobs.push(codec::decode_fixed(&bytes)?);
     }
     Ok(jobs)
 }

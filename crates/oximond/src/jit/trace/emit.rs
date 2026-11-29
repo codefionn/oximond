@@ -69,6 +69,9 @@
 //! This module owns the executable-memory lifetime and the one unsafe call
 //! that enters generated code.
 
+#[cfg(not(feature = "cranelift-0.138"))]
+use super::clif::InstBuilderImmS;
+use super::clif::{self, MemFlagsData};
 use super::compile::{
     ExitPlan, Extra, ExtraSource, LoweredMember, TraceCompileError, TraceCompileOptions, Writeback,
     link_slots_of, trace_call_sides,
@@ -104,7 +107,7 @@ use crate::runtime::{
     NATIVE_VALUE_TAG_THREAD, NativeTableHeader, NativeTableLayout,
 };
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlags, SigRef, Signature, StackSlotData,
+    AbiParam, Block, BlockArg, FuncRef, InstBuilder, SigRef, Signature, StackSlotData,
     StackSlotKind, UserFuncName, Value,
     condcodes::{FloatCC, IntCC},
     types,
@@ -699,7 +702,7 @@ fn define_forwarding_stub(
         builder.ins().call(callee, &params);
         builder.ins().return_(&[]);
         builder.seal_all_blocks();
-        builder.finalize();
+        clif::finalize(builder, module.target_config());
     }
     module.define_function(id, &mut context).map_err(Box::new)?;
     module.clear_context(&mut context);
@@ -730,13 +733,13 @@ fn define_table_set_stub(
         // dispatcher: the control block names the function and its context.
         let entry = builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, set_entry)),
         );
         let context_word = builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, host_context)),
         );
@@ -753,14 +756,14 @@ fn define_table_set_stub(
             .call_indirect(set_signature, entry, &arguments);
         let status = builder.inst_results(call)[0];
         builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             status,
             control,
             offset(mem::offset_of!(TraceControl, set_status)),
         );
         builder.ins().return_(&[]);
         builder.seal_all_blocks();
-        builder.finalize();
+        clif::finalize(builder, module.target_config());
     }
     module.define_function(id, &mut context).map_err(Box::new)?;
     module.clear_context(&mut context);
@@ -1024,7 +1027,7 @@ fn define_admit_table_stub(
         let control = params[0];
         let dispatch = builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, tables)),
         );
@@ -1032,14 +1035,14 @@ fn define_admit_table_stub(
         let call = builder.ins().call(callee, &[dispatch, params[1]]);
         let lane = builder.inst_results(call)[0];
         builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             lane,
             control,
             offset(mem::offset_of!(TraceControl, admit_lane)),
         );
         builder.ins().return_(&[]);
         builder.seal_all_blocks();
-        builder.finalize();
+        clif::finalize(builder, module.target_config());
     }
     module.define_function(id, &mut context).map_err(Box::new)?;
     module.clear_context(&mut context);
@@ -1125,14 +1128,14 @@ fn define_helper_stub(
             .call_indirect(helper_signature, callee, &params[2..]);
         let status = builder.inst_results(call)[0];
         builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             status,
             control,
             offset(mem::offset_of!(TraceControl, helper_status)),
         );
         builder.ins().return_(&[]);
         builder.seal_all_blocks();
-        builder.finalize();
+        clif::finalize(builder, module.target_config());
     }
     module.define_function(id, &mut context).map_err(Box::new)?;
     module.clear_context(&mut context);
@@ -2009,7 +2012,7 @@ pub(super) fn lower(
             versioned = lowerer.versioned_loop;
         }
         builder.seal_all_blocks();
-        builder.finalize();
+        clif::finalize(builder, module.target_config());
     }
     // The size of what Cranelift is asked to compile, which its time follows.
     let clif_insts: usize = context
@@ -2133,11 +2136,11 @@ fn define_function_entry(
             };
             let tag = builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 inputs,
                 offset(index * slot_size + mem::offset_of!(TraceInputSlot, tag)),
             );
-            let matches = builder.ins().icmp_imm(IntCC::Equal, tag, required);
+            let matches = builder.ins().icmp_imm_s(IntCC::Equal, tag, required);
             let accepted = builder.create_block();
             let mismatch = builder.create_block();
             builder.set_cold_block(mismatch);
@@ -2152,13 +2155,13 @@ fn define_function_entry(
         }
         let cap = builder.ins().load(
             types::I64,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
             control,
             offset(mem::offset_of!(TraceControl, depth_cap)),
         );
         let fuel = builder.ins().load(
             types::I64,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
             control,
             offset(mem::offset_of!(TraceControl, fuel)),
         );
@@ -2168,7 +2171,7 @@ fn define_function_entry(
         ] {
             builder
                 .ins()
-                .store(MemFlags::trusted(), value, control, offset(field));
+                .store(MemFlagsData::trusted(), value, control, offset(field));
         }
         let mut arguments = vec![control, cap, fuel];
         // The frame's tail call count.
@@ -2188,7 +2191,7 @@ fn define_function_entry(
             };
             arguments.push(builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 inputs,
                 offset(index * slot_size + mem::offset_of!(TraceInputSlot, bits)),
             ));
@@ -2204,26 +2207,34 @@ fn define_function_entry(
             };
             let at = offset(index * slot_size + mem::offset_of!(TraceInputSlot, bits));
             arguments.push(match ty {
-                TraceType::Float => builder.ins().load(types::F64, MemFlags::new(), inputs, at),
+                TraceType::Float => builder
+                    .ins()
+                    .load(types::F64, MemFlagsData::new(), inputs, at),
                 TraceType::Boolean => {
-                    let bits = builder.ins().load(types::I64, MemFlags::new(), inputs, at);
-                    builder.ins().icmp_imm(IntCC::NotEqual, bits, 0)
+                    let bits = builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::new(), inputs, at);
+                    builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0)
                 }
                 TraceType::Nil => builder.ins().iconst(types::I8, 0),
-                _ => builder.ins().load(types::I64, MemFlags::new(), inputs, at),
+                _ => builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), inputs, at),
             });
         }
         debug_assert_eq!(arguments.len(), body_signature.params.len());
         let call = builder.ins().call(body, &arguments);
         let results = builder.inst_results(call).to_vec();
         let status = results[0];
-        let returned = builder.ins().icmp_imm(IntCC::SignedGreaterThan, status, 0);
+        let returned = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThan, status, 0);
         let done = builder.create_block();
         let left = builder.create_block();
         builder.ins().brif(returned, done, &[], left, &[]);
         builder.switch_to_block(done);
         builder.ins().store(
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
             status,
             control,
             offset(mem::offset_of!(TraceControl, fuel)),
@@ -2231,13 +2242,17 @@ fn define_function_entry(
         if let Some(ty) = function.result {
             let value = results[1];
             let bits = match ty {
-                TraceType::Float => Some(builder.ins().bitcast(types::I64, MemFlags::new(), value)),
+                TraceType::Float => Some(builder.ins().bitcast(
+                    types::I64,
+                    MemFlagsData::new(),
+                    value,
+                )),
                 TraceType::Boolean => Some(builder.ins().uextend(types::I64, value)),
                 TraceType::Nil | TraceType::Any => None,
                 _ => Some(value),
             };
             if let Some(bits) = bits {
-                builder.ins().store(MemFlags::new(), bits, area, 0);
+                builder.ins().store(MemFlagsData::new(), bits, area, 0);
             }
         }
         let code = builder.ins().iconst(types::I64, RETURNED_CODE);
@@ -2245,10 +2260,10 @@ fn define_function_entry(
         builder.switch_to_block(left);
         // The exit's index.
         let negated = builder.ins().ineg(status);
-        let index = builder.ins().iadd_imm(negated, -1);
+        let index = builder.ins().iadd_imm_s(negated, -1);
         builder.ins().return_(&[index]);
         builder.seal_all_blocks();
-        builder.finalize();
+        clif::finalize(builder, module.target_config());
     }
     module
         .define_function(id, &mut context)
@@ -2783,7 +2798,7 @@ impl Lowerer<'_, '_> {
     /// `ty`, loaded here.
     fn load_input(&mut self, index: usize, ty: TraceType) -> Value {
         let control = self.control.expect("entry set the control block");
-        let flags = MemFlags::trusted().with_readonly();
+        let flags = clif::readonly(MemFlagsData::trusted());
         let inputs = self.builder.ins().load(
             types::I64,
             flags,
@@ -2796,7 +2811,7 @@ impl Lowerer<'_, '_> {
             TraceType::Float => self.builder.ins().load(types::F64, flags, inputs, at),
             TraceType::Boolean => {
                 let bits = self.builder.ins().load(types::I64, flags, inputs, at);
-                self.builder.ins().icmp_imm(IntCC::NotEqual, bits, 0)
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0)
             }
             TraceType::Nil => self.builder.ins().iconst(types::I8, 0),
             _ => self.builder.ins().load(types::I64, flags, inputs, at),
@@ -2819,18 +2834,18 @@ impl Lowerer<'_, '_> {
             .stride_bytes;
         let base = self.builder.ins().load(
             types::I64,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
             control,
             offset(mem::offset_of!(TraceControl, area)),
         );
         let cap = self.builder.ins().load(
             types::I64,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
             control,
             offset(mem::offset_of!(TraceControl, depth_cap)),
         );
         let depth = self.builder.ins().isub(cap, left);
-        let bytes = self.builder.ins().imul_imm(depth, stride);
+        let bytes = self.builder.ins().imul_imm_s(depth, stride);
         self.builder.ins().iadd(base, bytes)
     }
 
@@ -3060,48 +3075,51 @@ impl Lowerer<'_, '_> {
         let value_at = if subject_ty == TraceType::StringRef {
             subject
         } else {
-            let local = self.builder.ins().icmp_imm(
+            let local = self.builder.ins().icmp_imm_s(
                 IntCC::UnsignedLessThan,
                 subject,
                 ROOT_STRING_LANE_BASE.cast_signed(),
             );
             let bank = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, bank)),
             );
-            let banked = self.builder.ins().icmp_imm(IntCC::NotEqual, bank, 0);
+            let banked = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bank, 0);
             let ready = self.builder.ins().band(local, banked);
             let have = self.builder.create_block();
             self.builder.ins().brif(ready, have, &[], slow, &[]);
             self.builder.switch_to_block(have);
-            let at = self.builder.ins().ishl_imm(subject, 4);
+            let at = self.builder.ins().ishl_imm_s(subject, 4);
             self.builder.ins().iadd(bank, at)
         };
         let payload = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             value_at,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
-        let data = self.builder.ins().iadd_imm(
+        let data = self.builder.ins().iadd_imm_s(
             payload,
             i64::try_from(NATIVE_STRING_STORAGE_OFFSET).expect("small"),
         );
-        let form = self.builder.ins().load(types::I8, MemFlags::new(), data, 0);
+        let form = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), data, 0);
         let inline =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, form, i64::from(NATIVE_STRING_INLINE_TAG));
+                .icmp_imm_s(IntCC::Equal, form, i64::from(NATIVE_STRING_INLINE_TAG));
         let short = self.builder.create_block();
         self.builder.ins().brif(inline, short, &[], slow, &[]);
         self.builder.switch_to_block(short);
         let length = self
             .builder
             .ins()
-            .uload8(types::I64, MemFlags::new(), data, 1);
-        let bytes = self.builder.ins().iadd_imm(data, 2);
+            .uload8(types::I64, MemFlagsData::new(), data, 1);
+        let bytes = self.builder.ins().iadd_imm_s(data, 2);
 
         // Where the search starts: the interpreter's rule for a position in
         // `-2^31 <= init <= length + 1`. One past the end is a search that
@@ -3123,16 +3141,19 @@ impl Lowerer<'_, '_> {
                 } else {
                     (init, None)
                 };
-                let biased = self.builder.ins().iadd_imm(init, 1 << 31);
+                let biased = self.builder.ins().iadd_imm_s(init, 1 << 31);
                 let fits = self
                     .builder
                     .ins()
-                    .icmp_imm(IntCC::UnsignedLessThan, biased, 1 << 32);
-                let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, init, 0);
+                    .icmp_imm_s(IntCC::UnsignedLessThan, biased, 1 << 32);
+                let negative = self
+                    .builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedLessThan, init, 0);
                 let from_end = self.builder.ins().iadd(length, init);
-                let from_end = self.builder.ins().iadd_imm(from_end, 1);
+                let from_end = self.builder.ins().iadd_imm_s(from_end, 1);
                 let position = self.builder.ins().select(negative, from_end, init);
-                let past = self.builder.ins().iadd_imm(length, 1);
+                let past = self.builder.ins().iadd_imm_s(length, 1);
                 let within = self
                     .builder
                     .ins()
@@ -3147,7 +3168,7 @@ impl Lowerer<'_, '_> {
                 self.builder.switch_to_block(go);
                 let one = self.builder.ins().iconst(types::I64, 1);
                 let position = self.builder.ins().smax(position, one);
-                self.builder.ins().iadd_imm(position, -1)
+                self.builder.ins().iadd_imm_s(position, -1)
             }
         };
 
@@ -3184,14 +3205,14 @@ impl Lowerer<'_, '_> {
         let byte = self
             .builder
             .ins()
-            .uload8(types::I64, MemFlags::new(), address, 0);
+            .uload8(types::I64, MemFlagsData::new(), address, 0);
         let member = self.builder.ins().iadd(table, byte);
         let member = self
             .builder
             .ins()
-            .uload8(types::I64, MemFlags::new(), member, 0);
+            .uload8(types::I64, MemFlagsData::new(), member, 0);
         let on_miss = step.unwrap_or(missed);
-        let after = self.builder.ins().iadd_imm(at, 1);
+        let after = self.builder.ins().iadd_imm_s(at, 1);
         self.builder.ins().brif(
             member,
             run,
@@ -3226,12 +3247,12 @@ impl Lowerer<'_, '_> {
         let byte = self
             .builder
             .ins()
-            .uload8(types::I64, MemFlags::new(), address, 0);
+            .uload8(types::I64, MemFlagsData::new(), address, 0);
         let member = self.builder.ins().iadd(table, byte);
         let member = self
             .builder
             .ins()
-            .uload8(types::I64, MemFlags::new(), member, 0);
+            .uload8(types::I64, MemFlagsData::new(), member, 0);
         self.builder.ins().brif(
             member,
             run_step,
@@ -3240,7 +3261,7 @@ impl Lowerer<'_, '_> {
             &[BlockArg::Value(start), BlockArg::Value(end)],
         );
         self.builder.switch_to_block(run_step);
-        let longer = self.builder.ins().iadd_imm(end, 1);
+        let longer = self.builder.ins().iadd_imm_s(end, 1);
         self.builder
             .ins()
             .jump(run, &[BlockArg::Value(start), BlockArg::Value(longer)]);
@@ -3265,20 +3286,20 @@ impl Lowerer<'_, '_> {
                 Vec::new()
             }
             RunResults::Start => {
-                let first = self.builder.ins().iadd_imm(start, 1);
+                let first = self.builder.ins().iadd_imm_s(start, 1);
                 vec![BlockArg::Value(first)]
             }
             RunResults::Span => {
-                let first = self.builder.ins().iadd_imm(start, 1);
+                let first = self.builder.ins().iadd_imm_s(start, 1);
                 vec![BlockArg::Value(first), BlockArg::Value(end)]
             }
             RunResults::Whole => {
-                let first = self.builder.ins().iadd_imm(start, 1);
+                let first = self.builder.ins().iadd_imm_s(start, 1);
                 let lane = self.run_text(args[0], subject_ty, (first, end), guard, fuel)?;
                 vec![BlockArg::Value(lane)]
             }
             RunResults::SpanText => {
-                let first = self.builder.ins().iadd_imm(start, 1);
+                let first = self.builder.ins().iadd_imm_s(start, 1);
                 let lane = self.run_text(args[0], subject_ty, (first, end), guard, fuel)?;
                 vec![
                     BlockArg::Value(first),
@@ -3340,7 +3361,7 @@ impl Lowerer<'_, '_> {
         };
         let context = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, host_context)),
         );
@@ -3348,7 +3369,7 @@ impl Lowerer<'_, '_> {
         let out = self
             .builder
             .ins()
-            .iadd_imm(control, i64::from(offset(out_at)));
+            .iadd_imm_s(control, i64::from(offset(out_at)));
         let three = self.builder.ins().iconst(types::I64, 3);
         let integer = self.builder.ins().iconst(types::I64, TRACE_TAG_INTEGER);
         let arguments = [context, out, three, tag, bits, integer, from, integer, to];
@@ -3364,7 +3385,7 @@ impl Lowerer<'_, '_> {
             .ins()
             .call_indirect(signature, callee, &arguments);
         let status = self.builder.inst_results(call)[0];
-        let answered = self.builder.ins().icmp_imm(IntCC::Equal, status, 0);
+        let answered = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 0);
         let pass = self.builder.create_block();
         let fail = self.builder.create_block();
         self.builder.set_cold_block(fail);
@@ -3375,7 +3396,7 @@ impl Lowerer<'_, '_> {
         Ok(self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), control, offset(out_at)))
+            .load(types::I64, MemFlagsData::new(), control, offset(out_at)))
     }
 
     /// The index in `prepared` of the gmatch pattern the tree makes its
@@ -3471,11 +3492,11 @@ impl Lowerer<'_, '_> {
         let old = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::trusted(), address, 0);
-        let new = self.builder.ins().iadd_imm(old, amount);
+            .load(types::I64, MemFlagsData::trusted(), address, 0);
+        let new = self.builder.ins().iadd_imm_s(old, amount);
         self.builder
             .ins()
-            .store(MemFlags::trusted(), new, address, 0);
+            .store(MemFlagsData::trusted(), new, address, 0);
     }
 
     /// Counts one executed bound check of an access keyed by `key`.
@@ -3841,7 +3862,7 @@ impl Lowerer<'_, '_> {
                 let high = constant(self, true, -check.high);
                 self.builder.ins().fadd(length_float, high)
             } else {
-                self.builder.ins().iadd_imm(length, -check.high)
+                self.builder.ins().iadd_imm_s(length, -check.high)
             };
             if let Some(shift) = shift {
                 if float {
@@ -3998,7 +4019,7 @@ impl Lowerer<'_, '_> {
             .into_iter()
             .map(|(current, step, step_value)| match (step, step_value) {
                 (_, Some(step)) => self.builder.ins().iadd(current, step),
-                (RangeStep::Constant(step), None) => self.builder.ins().iadd_imm(current, step),
+                (RangeStep::Constant(step), None) => self.builder.ins().iadd_imm_s(current, step),
                 (RangeStep::Invariant { .. }, None) => {
                     unreachable!("an invariant step has its integer")
                 }
@@ -4123,7 +4144,7 @@ impl Lowerer<'_, '_> {
                 Some(shift) => self.builder.ins().iadd(copy, shift),
                 None => copy,
             };
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             let row = self.builder.ins().iadd(base, scaled);
             self.fast.as_mut()?.rows.push(FastRow {
                 base,
@@ -4290,7 +4311,7 @@ impl Lowerer<'_, '_> {
                     .map(|input| input.value)
                     .ok_or(TraceCompileError::NativeBackendRejected)?;
                 let count = self.value(counted);
-                let next = self.builder.ins().iadd_imm(count, 1);
+                let next = self.builder.ins().iadd_imm_s(count, 1);
                 let mut passed = vec![fuel, next];
                 for arg in args {
                     passed.push(self.value(*arg));
@@ -4336,7 +4357,7 @@ impl Lowerer<'_, '_> {
         if !ir.bindings.is_empty() {
             let inputs = self.builder.ins().load(
                 types::I64,
-                MemFlags::trusted().with_readonly(),
+                clif::readonly(MemFlagsData::trusted()),
                 control,
                 offset(mem::offset_of!(TraceControl, inputs)),
             );
@@ -4387,12 +4408,12 @@ impl Lowerer<'_, '_> {
         }
         // Each activation spends one unit of fuel, so a long recursion still
         // comes back to the VM.
-        let fuel = self.builder.ins().iadd_imm(fuel, -1);
+        let fuel = self.builder.ins().iadd_imm_s(fuel, -1);
         self.activation_fuel = Some(fuel);
         let go = self
             .builder
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThan, fuel, 0);
+            .icmp_imm_s(IntCC::SignedGreaterThan, fuel, 0);
         let run = self.builder.create_block();
         let poll = self.builder.create_block();
         self.builder.set_cold_block(poll);
@@ -4441,7 +4462,7 @@ impl Lowerer<'_, '_> {
             let room = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::SignedGreaterThan, left, 0);
+                .icmp_imm_s(IntCC::SignedGreaterThan, left, 0);
             let call = self.builder.create_block();
             let at_cap = self.builder.create_block();
             self.builder.set_cold_block(at_cap);
@@ -4449,7 +4470,7 @@ impl Lowerer<'_, '_> {
             self.builder.switch_to_block(at_cap);
             self.leave(guard, fuel)?;
             self.builder.switch_to_block(call);
-            let below = self.builder.ins().iadd_imm(left, -1);
+            let below = self.builder.ins().iadd_imm_s(left, -1);
             self.deeper = Some(below);
             below
         };
@@ -4471,7 +4492,7 @@ impl Lowerer<'_, '_> {
         let returned = self
             .builder
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThan, status, 0);
+            .icmp_imm_s(IntCC::SignedGreaterThan, status, 0);
         let back = self.builder.create_block();
         let unwinding = self.builder.create_block();
         self.builder.set_cold_block(unwinding);
@@ -4484,7 +4505,7 @@ impl Lowerer<'_, '_> {
             .iconst(types::I64, i64::try_from(unwind).expect("exit index fits"));
         self.builder
             .ins()
-            .store(MemFlags::new(), index, exit_area, header_offset);
+            .store(MemFlagsData::new(), index, exit_area, header_offset);
         let mut passed = vec![status];
         if let Some(ty) = result {
             passed.push(self.zero(ty));
@@ -4515,11 +4536,11 @@ impl Lowerer<'_, '_> {
         poll_exit: Option<usize>,
         cost: u32,
     ) -> Result<(), TraceCompileError> {
-        let remaining = self.builder.ins().iadd_imm(fuel, -1);
+        let remaining = self.builder.ins().iadd_imm_s(fuel, -1);
         let go = self
             .builder
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThan, remaining, 0);
+            .icmp_imm_s(IntCC::SignedGreaterThan, remaining, 0);
         let poll = self.builder.create_block();
         self.builder.set_cold_block(poll);
         let mut loop_args = next;
@@ -4529,7 +4550,7 @@ impl Lowerer<'_, '_> {
         // next one needs no test. The poll exit reports the budget the
         // iteration began with, and its descriptor charges the whole path.
         if let Some(budget) = self.budget {
-            let paid = self.builder.ins().iadd_imm(budget, -i64::from(cost));
+            let paid = self.builder.ins().iadd_imm_s(budget, -i64::from(cost));
             loop_args.push(paid);
         }
         // The fast version's integer copies of its float inductions.
@@ -4563,13 +4584,13 @@ impl Lowerer<'_, '_> {
         self.entry_inputs = Some(inputs);
         self.rows = Some(self.builder.ins().load(
             types::I64,
-            MemFlags::new().with_readonly(),
+            clif::readonly(MemFlagsData::new()),
             control,
             offset(mem::offset_of!(TraceControl, rows)),
         ));
         let fuel = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, fuel)),
         );
@@ -4658,7 +4679,7 @@ impl Lowerer<'_, '_> {
                     _ => return Err(TraceCompileError::NativeBackendRejected),
                 };
                 let (value, holds) = match input.ty {
-                    TraceType::Float => (float, self.builder.ins().bxor_imm(integer, 1)),
+                    TraceType::Float => (float, self.builder.ins().bxor_imm_s(integer, 1)),
                     TraceType::Integer => (
                         self.builder.ins().fcvt_to_sint_sat(types::I64, float),
                         integer,
@@ -4721,12 +4742,12 @@ impl Lowerer<'_, '_> {
                                 .ok_or(TraceCompileError::NativeBackendRejected)?;
                             let tag = self.builder.ins().load(
                                 types::I64,
-                                MemFlags::new(),
+                                MemFlagsData::new(),
                                 inputs,
                                 offset(position * mem::size_of::<TraceInputSlot>())
                                     + offset(mem::offset_of!(TraceInputSlot, tag)),
                             );
-                            let difference = self.builder.ins().bxor_imm(tag, required);
+                            let difference = self.builder.ins().bxor_imm_s(tag, required);
                             extras_differ = Some(match extras_differ {
                                 Some(earlier) => self.builder.ins().bor(earlier, difference),
                                 None => difference,
@@ -4744,12 +4765,12 @@ impl Lowerer<'_, '_> {
                             entry_tag(input.ty).ok_or(TraceCompileError::NativeBackendRejected)?;
                         let tag = self.builder.ins().load(
                             types::I64,
-                            MemFlags::new(),
+                            MemFlagsData::new(),
                             inputs,
                             offset(slot * mem::size_of::<TraceInputSlot>())
                                 + offset(mem::offset_of!(TraceInputSlot, tag)),
                         );
-                        let difference = self.builder.ins().bxor_imm(tag, required);
+                        let difference = self.builder.ins().bxor_imm_s(tag, required);
                         extras_differ = Some(match extras_differ {
                             Some(earlier) => self.builder.ins().bor(earlier, difference),
                             None => difference,
@@ -4794,7 +4815,7 @@ impl Lowerer<'_, '_> {
         // The extra inputs hold the types the side was recorded with, or the
         // side declines to run.
         if let Some(differs) = extras_differ {
-            let holds = self.builder.ins().icmp_imm(IntCC::Equal, differs, 0);
+            let holds = self.builder.ins().icmp_imm_s(IntCC::Equal, differs, 0);
             subtypes = Some(match subtypes {
                 Some(held) => self.builder.ins().band(held, holds),
                 None => holds,
@@ -4889,20 +4910,20 @@ impl Lowerer<'_, '_> {
             TraceType::Float => self
                 .builder
                 .ins()
-                .load(types::F64, MemFlags::new(), area, at),
+                .load(types::F64, MemFlagsData::new(), area, at),
             TraceType::Boolean => {
                 let bits = self
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), area, at);
-                self.builder.ins().icmp_imm(IntCC::NotEqual, bits, 0)
+                    .load(types::I64, MemFlagsData::new(), area, at);
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0)
             }
             TraceType::Nil => self.builder.ins().iconst(types::I8, 0),
             TraceType::Any => return Err(TraceCompileError::NativeBackendRejected),
             _ => self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), area, at),
+                .load(types::I64, MemFlagsData::new(), area, at),
         })
     }
 
@@ -4919,7 +4940,7 @@ impl Lowerer<'_, '_> {
         let spec = self.detached.expect("a side compiled apart");
         let poll_exit = poll_exit.ok_or(TraceCompileError::MissingPollSnapshot)?;
         let ir = self.ir;
-        let remaining = self.builder.ins().iadd_imm(fuel, -1);
+        let remaining = self.builder.ins().iadd_imm_s(fuel, -1);
         if spec.exit_style {
             self.emit_exit(poll_exit, remaining);
             return Ok(());
@@ -4945,7 +4966,7 @@ impl Lowerer<'_, '_> {
         let go = self
             .builder
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThan, remaining, 0);
+            .icmp_imm_s(IntCC::SignedGreaterThan, remaining, 0);
         let linked = self.builder.create_block();
         let poll = self.builder.create_block();
         self.builder.set_cold_block(poll);
@@ -4963,14 +4984,14 @@ impl Lowerer<'_, '_> {
                 _ => value,
             };
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 bits,
                 area,
                 offset(index * mem::size_of::<i64>()),
             );
         }
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             remaining,
             control,
             offset(mem::offset_of!(TraceControl, fuel)),
@@ -5050,7 +5071,7 @@ impl Lowerer<'_, '_> {
                         TraceType::Float => {
                             self.builder
                                 .ins()
-                                .bitcast(types::I64, MemFlags::new(), value)
+                                .bitcast(types::I64, MemFlagsData::new(), value)
                         }
                         TraceType::Boolean => self.builder.ins().uextend(types::I64, value),
                         TraceType::Nil => self.builder.ins().iconst(types::I64, 0),
@@ -5064,7 +5085,7 @@ impl Lowerer<'_, '_> {
                             TraceType::Float => {
                                 self.builder
                                     .ins()
-                                    .bitcast(types::I64, MemFlags::new(), value)
+                                    .bitcast(types::I64, MemFlagsData::new(), value)
                             }
                             TraceType::Boolean => self.builder.ins().uextend(types::I64, value),
                             _ => value,
@@ -5079,13 +5100,13 @@ impl Lowerer<'_, '_> {
             let tag = self.builder.ins().iconst(types::I64, tag);
             let at = offset(position * slot_size);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 tag,
                 inputs,
                 at + offset(mem::offset_of!(TraceInputSlot, tag)),
             );
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 bits,
                 inputs,
                 at + offset(mem::offset_of!(TraceInputSlot, bits)),
@@ -5136,7 +5157,7 @@ impl Lowerer<'_, '_> {
                     _ => return Err(TraceCompileError::NativeBackendRejected),
                 };
                 let (value, holds) = match input.ty {
-                    TraceType::Float => (float, self.builder.ins().bxor_imm(integer, 1)),
+                    TraceType::Float => (float, self.builder.ins().bxor_imm_s(integer, 1)),
                     TraceType::Integer => (
                         self.builder.ins().fcvt_to_sint_sat(types::I64, float),
                         integer,
@@ -5237,9 +5258,11 @@ impl Lowerer<'_, '_> {
             let total = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), control, at);
-            let more = self.builder.ins().iadd_imm(total, amount);
-            self.builder.ins().store(MemFlags::new(), more, control, at);
+                .load(types::I64, MemFlagsData::new(), control, at);
+            let more = self.builder.ins().iadd_imm_s(total, amount);
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), more, control, at);
         }
     }
 
@@ -5250,9 +5273,11 @@ impl Lowerer<'_, '_> {
         let links = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), control, at);
-        let more = self.builder.ins().iadd_imm(links, 1);
-        self.builder.ins().store(MemFlags::new(), more, control, at);
+            .load(types::I64, MemFlagsData::new(), control, at);
+        let more = self.builder.ins().iadd_imm_s(links, 1);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), more, control, at);
     }
 
     /// The terminal exit of the current trace with the loop side `side`
@@ -5479,7 +5504,7 @@ impl Lowerer<'_, '_> {
         if self.ir.counted {
             self.budget = Some(self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, budget)),
             ));
@@ -5497,13 +5522,13 @@ impl Lowerer<'_, '_> {
         // Nothing in a run moves the rows, so one load serves every access.
         self.rows = Some(self.builder.ins().load(
             types::I64,
-            MemFlags::new().with_readonly(),
+            clif::readonly(MemFlagsData::new()),
             control,
             offset(mem::offset_of!(TraceControl, rows)),
         ));
         let fuel = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, fuel)),
         );
@@ -5522,11 +5547,11 @@ impl Lowerer<'_, '_> {
             let base = offset(index * slot_size);
             let tag = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 inputs,
                 base + offset(mem::offset_of!(TraceInputSlot, tag)),
             );
-            let difference = self.builder.ins().bxor_imm(tag, required);
+            let difference = self.builder.ins().bxor_imm_s(tag, required);
             differs = Some(match differs {
                 Some(earlier) => self.builder.ins().bor(earlier, difference),
                 None => difference,
@@ -5621,8 +5646,8 @@ impl Lowerer<'_, '_> {
         let tag = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), inputs, at);
-        let holds = self.builder.ins().icmp_imm(IntCC::Equal, tag, required);
+            .load(types::I64, MemFlagsData::new(), inputs, at);
+        let holds = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, required);
         let pass = self.builder.create_block();
         let fail = self.builder.create_block();
         self.builder.set_cold_block(fail);
@@ -5683,13 +5708,13 @@ impl Lowerer<'_, '_> {
             let (tag, bits) = self.scalar_word(ty, value);
             let at = offset(slot * mem::size_of::<TraceInputSlot>());
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 tag,
                 inputs,
                 at + offset(mem::offset_of!(TraceInputSlot, tag)),
             );
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 bits,
                 inputs,
                 at + offset(mem::offset_of!(TraceInputSlot, bits)),
@@ -5704,22 +5729,23 @@ impl Lowerer<'_, '_> {
         let at = offset(index * mem::size_of::<TraceInputSlot>())
             + offset(mem::offset_of!(TraceInputSlot, bits));
         match ty {
-            TraceType::Float => self
-                .builder
-                .ins()
-                .load(types::F64, MemFlags::new(), inputs, at),
+            TraceType::Float => {
+                self.builder
+                    .ins()
+                    .load(types::F64, MemFlagsData::new(), inputs, at)
+            }
             TraceType::Boolean => {
                 let bits = self
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), inputs, at);
-                self.builder.ins().icmp_imm(IntCC::NotEqual, bits, 0)
+                    .load(types::I64, MemFlagsData::new(), inputs, at);
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0)
             }
             TraceType::Nil | TraceType::Any => self.builder.ins().iconst(types::I8, 0),
             _ => self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), inputs, at),
+                .load(types::I64, MemFlagsData::new(), inputs, at),
         }
     }
 
@@ -5736,7 +5762,7 @@ impl Lowerer<'_, '_> {
         self.words = Some(
             self.builder
                 .ins()
-                .iadd_imm(inputs, i64::from(offset(first * slot_size))),
+                .iadd_imm_s(inputs, i64::from(offset(first * slot_size))),
         );
         for (index, binding) in ir.bindings.iter().enumerate() {
             let base = offset((first + index) * slot_size);
@@ -5748,11 +5774,11 @@ impl Lowerer<'_, '_> {
                     let address =
                         self.builder
                             .ins()
-                            .load(types::I64, MemFlags::new(), inputs, bits_at);
+                            .load(types::I64, MemFlagsData::new(), inputs, bits_at);
                     let length =
                         self.builder
                             .ins()
-                            .load(types::I64, MemFlags::new(), inputs, aux_at);
+                            .load(types::I64, MemFlagsData::new(), inputs, aux_at);
                     length_float = Some(self.builder.ins().fcvt_from_sint(types::F64, length));
                     (address, length)
                 }
@@ -5760,7 +5786,7 @@ impl Lowerer<'_, '_> {
                     let address =
                         self.builder
                             .ins()
-                            .load(types::I64, MemFlags::new(), inputs, bits_at);
+                            .load(types::I64, MemFlagsData::new(), inputs, bits_at);
                     (address, address)
                 }
                 BindingKind::Header { .. } => {
@@ -5769,7 +5795,7 @@ impl Lowerer<'_, '_> {
                     let address =
                         self.builder
                             .ins()
-                            .load(types::I64, MemFlags::new(), inputs, bits_at);
+                            .load(types::I64, MemFlagsData::new(), inputs, bits_at);
                     (address, address)
                 }
                 BindingKind::NoMetatable | BindingKind::Hash if self.native_probe => {
@@ -5778,11 +5804,11 @@ impl Lowerer<'_, '_> {
                     let slots =
                         self.builder
                             .ins()
-                            .load(types::I64, MemFlags::new(), inputs, bits_at);
-                    let mask = self
-                        .builder
-                        .ins()
-                        .load(types::I64, MemFlags::new(), inputs, aux_at);
+                            .load(types::I64, MemFlagsData::new(), inputs, bits_at);
+                    let mask =
+                        self.builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::new(), inputs, aux_at);
                     (slots, mask)
                 }
                 BindingKind::Callee { .. }
@@ -5796,10 +5822,10 @@ impl Lowerer<'_, '_> {
                 }
                 BindingKind::Length { ty, .. } => {
                     let clif = clif_type(*ty);
-                    let length = self
-                        .builder
-                        .ins()
-                        .load(clif, MemFlags::new(), inputs, bits_at);
+                    let length =
+                        self.builder
+                            .ins()
+                            .load(clif, MemFlagsData::new(), inputs, bits_at);
                     (length, length)
                 }
             };
@@ -5930,8 +5956,11 @@ impl Lowerer<'_, '_> {
                     NumericOp::TrickBits => {
                         let bias = self.builder.ins().f64const(6_755_399_441_055_744.0);
                         let sum = self.builder.ins().fadd(source_value, bias);
-                        let packed = self.builder.ins().bitcast(types::I64, MemFlags::new(), sum);
-                        self.builder.ins().band_imm(packed, 0xffff_ffff)
+                        let packed =
+                            self.builder
+                                .ins()
+                                .bitcast(types::I64, MemFlagsData::new(), sum);
+                        self.builder.ins().band_imm_s(packed, 0xffff_ffff)
                     }
                 })
             }
@@ -6035,7 +6064,7 @@ impl Lowerer<'_, '_> {
             TraceOp::Not { source } => Some(match ty_of(self, *source) {
                 TraceType::Boolean => {
                     let source_value = self.value(*source);
-                    self.builder.ins().icmp_imm(IntCC::Equal, source_value, 0)
+                    self.builder.ins().icmp_imm_s(IntCC::Equal, source_value, 0)
                 }
                 TraceType::Nil => self.builder.ins().iconst(types::I8, 1),
                 _ => self.builder.ins().iconst(types::I8, 0),
@@ -6184,7 +6213,7 @@ impl Lowerer<'_, '_> {
                     }
                     _ => Some(self.builder.ins().load(
                         clif_type(ty),
-                        MemFlags::new(),
+                        MemFlagsData::new(),
                         slot,
                         NATIVE_VALUE_PAYLOAD_OFFSET,
                     )),
@@ -6200,7 +6229,7 @@ impl Lowerer<'_, '_> {
                 let slot = self.field_slot(*table, *field, *guard, fuel, ahead)?;
                 let stored = self.value(*value);
                 self.builder.ins().store(
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     stored,
                     slot,
                     NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -6258,7 +6287,7 @@ impl Lowerer<'_, '_> {
                 let slot = self.bound[*binding as usize].0;
                 Some(self.builder.ins().load(
                     clif_type(ty),
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     slot,
                     NATIVE_VALUE_PAYLOAD_OFFSET,
                 ))
@@ -6267,7 +6296,7 @@ impl Lowerer<'_, '_> {
                 let slot = self.bound[*binding as usize].0;
                 let stored = self.value(*value);
                 self.builder.ins().store(
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     stored,
                     slot,
                     NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -6294,7 +6323,7 @@ impl Lowerer<'_, '_> {
                 Some(
                     self.builder
                         .ins()
-                        .load(clif_type(*ty), MemFlags::new(), words, at),
+                        .load(clif_type(*ty), MemFlagsData::new(), words, at),
                 )
             }
             TraceOp::TableLength { binding, .. } => Some(self.bound[*binding as usize].0),
@@ -6335,7 +6364,7 @@ impl Lowerer<'_, '_> {
                 let byte = self
                     .builder
                     .ins()
-                    .uload8(types::I64, MemFlags::new(), address, 0);
+                    .uload8(types::I64, MemFlagsData::new(), address, 0);
                 Some(if ty == TraceType::Float {
                     self.builder.ins().fcvt_from_uint(types::F64, byte)
                 } else {
@@ -6471,11 +6500,11 @@ impl Lowerer<'_, '_> {
             let bits = self
                 .builder
                 .ins()
-                .bitcast(types::I64, MemFlags::new(), shifted);
+                .bitcast(types::I64, MemFlagsData::new(), shifted);
             let magic_bits = FLOAT_INTEGER_MAGIC.to_bits().cast_signed();
-            self.builder.ins().iadd_imm(bits, -(magic_bits + 1))
+            self.builder.ins().iadd_imm_s(bits, -(magic_bits + 1))
         } else {
-            let index = self.builder.ins().iadd_imm(key_value, -1);
+            let index = self.builder.ins().iadd_imm_s(key_value, -1);
             let in_range = self
                 .builder
                 .ins()
@@ -6515,21 +6544,25 @@ impl Lowerer<'_, '_> {
         let row = self.row_address(lane);
         let address = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             row,
             offset(field as usize * mem::size_of::<usize>()),
         );
         let pass = self.builder.create_block();
         self.builder.ins().brif(address, pass, &[], fail, &[]);
         self.builder.switch_to_block(pass);
-        let base =
-            self.builder
-                .ins()
-                .load(types::I64, MemFlags::new(), address, layout.array_pointer);
-        let length =
-            self.builder
-                .ins()
-                .load(types::I64, MemFlags::new(), address, layout.array_length);
+        let base = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            address,
+            layout.array_pointer,
+        );
+        let length = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            address,
+            layout.array_length,
+        );
         let length_float = self.builder.ins().fcvt_from_sint(types::F64, length);
         Ok(((base, length, length_float), false))
     }
@@ -6572,7 +6605,7 @@ impl Lowerer<'_, '_> {
         let (base, length, length_float) = words;
         let index = self.index_within((length, Some(length_float)), key, Some(guard), fail);
         debug_assert_eq!(NATIVE_VALUE_SIZE, 16);
-        let scaled = self.builder.ins().ishl_imm(index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(index, 4);
         let slot = self.builder.ins().iadd(base, scaled);
         let value = self.slot_access(slot, fail, ty, stored, guard, fuel)?;
         // The words are defined past the check of the row's address word,
@@ -6606,13 +6639,13 @@ impl Lowerer<'_, '_> {
         let at = offset(index * mem::size_of::<TraceInputSlot>());
         let base = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             words,
             at + offset(mem::offset_of!(TraceInputSlot, bits)),
         );
         let length = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             words,
             at + offset(mem::offset_of!(TraceInputSlot, tag)),
         );
@@ -6705,7 +6738,7 @@ impl Lowerer<'_, '_> {
                 return Ok(match stored {
                     Some(value) => {
                         self.builder.ins().store(
-                            MemFlags::new(),
+                            MemFlagsData::new(),
                             value,
                             fact.slot,
                             NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -6714,7 +6747,7 @@ impl Lowerer<'_, '_> {
                     }
                     None => self.builder.ins().load(
                         clif_type(ty),
-                        MemFlags::new(),
+                        MemFlagsData::new(),
                         fact.slot,
                         NATIVE_VALUE_PAYLOAD_OFFSET,
                     ),
@@ -6735,10 +6768,10 @@ impl Lowerer<'_, '_> {
         let (slot, fail) = if let Some((row, disp)) = proven {
             let fail = self.builder.create_block();
             self.builder.set_cold_block(fail);
-            (self.builder.ins().iadd_imm(row, i64::from(disp)), fail)
+            (self.builder.ins().iadd_imm_s(row, i64::from(disp)), fail)
         } else {
             let (index, fail, base) = self.bound_index(binding, key, guard);
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             (self.builder.ins().iadd(base, scaled), fail)
         };
         let result = self.slot_access(slot, fail, ty, stored, guard, fuel)?;
@@ -6762,7 +6795,7 @@ impl Lowerer<'_, '_> {
             .copied()
         {
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 stored,
                 fact.slot,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -6773,9 +6806,12 @@ impl Lowerer<'_, '_> {
         let fail = self.builder.create_block();
         self.builder.set_cold_block(fail);
         let index = self.index_within((length, length_float), key, None, fail);
-        let scaled = self.builder.ins().ishl_imm(index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(index, 4);
         let slot = self.builder.ins().iadd(base, scaled);
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         let wanted = match ty {
             TraceType::Float => NATIVE_VALUE_TAG_NUMBER,
             TraceType::Integer => NATIVE_VALUE_TAG_INTEGER,
@@ -6784,7 +6820,7 @@ impl Lowerer<'_, '_> {
         let matches = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(wanted));
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(wanted));
         let pass = self.builder.create_block();
         self.builder.ins().brif(matches, pass, &[], fail, &[]);
         self.builder.switch_to_block(fail);
@@ -6792,9 +6828,12 @@ impl Lowerer<'_, '_> {
             .ins()
             .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
         self.builder.switch_to_block(pass);
-        self.builder
-            .ins()
-            .store(MemFlags::new(), stored, slot, NATIVE_VALUE_PAYLOAD_OFFSET);
+        self.builder.ins().store(
+            MemFlagsData::new(),
+            stored,
+            slot,
+            NATIVE_VALUE_PAYLOAD_OFFSET,
+        );
         self.note_slot(binding, key, slot, ty);
     }
 
@@ -6824,8 +6863,11 @@ impl Lowerer<'_, '_> {
         // floor form adds the divisor to a remainder of the other sign.
         let rem = self.builder.ins().srem(left_integer, right_integer);
         let signs = self.builder.ins().bxor(rem, right_integer);
-        let differs = self.builder.ins().icmp_imm(IntCC::SignedLessThan, signs, 0);
-        let nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, rem, 0);
+        let differs = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
         let adjust = self.builder.ins().band(differs, nonzero);
         let shifted = self.builder.ins().iadd(rem, right_integer);
         let remainder = self.builder.ins().select(adjust, shifted, rem);
@@ -6859,13 +6901,16 @@ impl Lowerer<'_, '_> {
         let (slot, fail) = if let Some((row, disp)) = proven {
             let fail = self.builder.create_block();
             self.builder.set_cold_block(fail);
-            (self.builder.ins().iadd_imm(row, i64::from(disp)), fail)
+            (self.builder.ins().iadd_imm_s(row, i64::from(disp)), fail)
         } else {
             let (index, fail, base) = self.bound_index(binding, key, guard);
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             (self.builder.ins().iadd(base, scaled), fail)
         };
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         let integer = self.builder.create_block();
         let other = self.builder.create_block();
         let float = self.builder.create_block();
@@ -6875,7 +6920,7 @@ impl Lowerer<'_, '_> {
         let is_integer =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_INTEGER));
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_INTEGER));
         self.builder
             .ins()
             .brif(is_integer, integer, &[], other, &[]);
@@ -6883,12 +6928,12 @@ impl Lowerer<'_, '_> {
         let is_float =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NUMBER));
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NUMBER));
         self.builder.ins().brif(is_float, float, &[], fail, &[]);
         self.builder.switch_to_block(float);
         let held = self.builder.ins().load(
             types::F64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             slot,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
@@ -6900,15 +6945,15 @@ impl Lowerer<'_, '_> {
         self.builder.switch_to_block(integer);
         let bits = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             slot,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
-        let shifted = self.builder.ins().iadd_imm(bits, 1_i64 << 53);
+        let shifted = self.builder.ins().iadd_imm_s(bits, 1_i64 << 53);
         let in_range =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, 1_i64 << 54);
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, shifted, 1_i64 << 54);
         let exact = self.builder.create_block();
         self.builder.ins().brif(in_range, exact, &[], fail, &[]);
         self.builder.switch_to_block(exact);
@@ -6956,13 +7001,16 @@ impl Lowerer<'_, '_> {
         let refused = self.builder.create_block();
         self.builder.set_cold_block(refused);
         debug_assert_eq!(NATIVE_VALUE_SIZE, 16);
-        let scaled = self.builder.ins().ishl_imm(index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(index, 4);
         let slot = self.builder.ins().iadd(base, scaled);
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
-        let hole = self
+        let tag = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+            .load(types::I8, MemFlagsData::new(), slot, 0);
+        let hole =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
         self.builder.ins().brif(hole, read, &[], refused, &[]);
         self.builder.switch_to_block(outside);
         let header = self.header_binding(binding);
@@ -6971,7 +7019,7 @@ impl Lowerer<'_, '_> {
                 let words = self.words.expect("entry located the binding slots");
                 let flags = self.builder.ins().load(
                     types::I64,
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     words,
                     offset(
                         header * mem::size_of::<TraceInputSlot>()
@@ -7017,7 +7065,10 @@ impl Lowerer<'_, '_> {
         guard: GuardId,
         fuel: Value,
     ) -> Result<Value, TraceCompileError> {
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         self.slot_checked(slot, tag, fail, ty, stored, guard, fuel)
     }
 
@@ -7046,7 +7097,7 @@ impl Lowerer<'_, '_> {
         let matches = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(wanted));
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(wanted));
         let pass = self.builder.create_block();
         self.builder.ins().brif(matches, pass, &[], fail, &[]);
         self.builder.switch_to_block(fail);
@@ -7075,14 +7126,17 @@ impl Lowerer<'_, '_> {
         }
         Ok(match stored {
             Some(value) => {
-                self.builder
-                    .ins()
-                    .store(MemFlags::new(), value, slot, NATIVE_VALUE_PAYLOAD_OFFSET);
+                self.builder.ins().store(
+                    MemFlagsData::new(),
+                    value,
+                    slot,
+                    NATIVE_VALUE_PAYLOAD_OFFSET,
+                );
                 value
             }
             None => self.builder.ins().load(
                 clif_type(ty),
-                MemFlags::new(),
+                MemFlagsData::new(),
                 slot,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
             ),
@@ -7132,10 +7186,10 @@ impl Lowerer<'_, '_> {
                 self.builder.switch_to_block(next);
             }
             let index = self.trusted_index(key);
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             let slot = self.builder.ins().iadd(base, scaled);
             (
-                self.builder.ins().iadd_imm(index, 1),
+                self.builder.ins().iadd_imm_s(index, 1),
                 fail,
                 base,
                 Some(slot),
@@ -7143,18 +7197,21 @@ impl Lowerer<'_, '_> {
         } else {
             // The key is a slot inside the array, and the slot holds a value.
             let (index, fail, base) = self.bound_index(binding, key, guard);
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             let slot = self.builder.ins().iadd(base, scaled);
-            let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+            let tag = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlagsData::new(), slot, 0);
             let empty =
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+                    .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
             let held = self.builder.create_block();
             self.builder.ins().brif(empty, fail, &[], held, &[]);
             self.builder.switch_to_block(held);
             (
-                self.builder.ins().iadd_imm(index, 1),
+                self.builder.ins().iadd_imm_s(index, 1),
                 fail,
                 base,
                 Some(slot),
@@ -7169,7 +7226,7 @@ impl Lowerer<'_, '_> {
             let params = self.builder.block_params(found);
             (params[0], params[1], params[2])
         };
-        let number = self.builder.ins().iadd_imm(index, 1);
+        let number = self.builder.ins().iadd_imm_s(index, 1);
         let number = if ty == TraceType::Float {
             self.builder.ins().fcvt_from_sint(types::F64, number)
         } else {
@@ -7253,9 +7310,12 @@ impl Lowerer<'_, '_> {
             through_vm
         } else {
             let (index, through_vm, base) = self.bound_index(binding, key, guard);
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             let slot = self.builder.ins().iadd(base, scaled);
-            let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+            let tag = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlagsData::new(), slot, 0);
             let wanted = match ty {
                 TraceType::Float => NATIVE_VALUE_TAG_NUMBER,
                 TraceType::Integer => NATIVE_VALUE_TAG_INTEGER,
@@ -7264,15 +7324,18 @@ impl Lowerer<'_, '_> {
             let matches = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::Equal, tag, i64::from(wanted));
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(wanted));
             let overwrite = self.builder.create_block();
             self.builder
                 .ins()
                 .brif(matches, overwrite, &[], through_vm, &[]);
             self.builder.switch_to_block(overwrite);
-            self.builder
-                .ins()
-                .store(MemFlags::new(), stored, slot, NATIVE_VALUE_PAYLOAD_OFFSET);
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                stored,
+                slot,
+                NATIVE_VALUE_PAYLOAD_OFFSET,
+            );
             self.builder.ins().jump(done, &[]);
             through_vm
         };
@@ -7301,13 +7364,13 @@ impl Lowerer<'_, '_> {
             // VM's entry, without the stub that saves every register.
             let entry = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, set_entry)),
             );
             let context = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, host_context)),
             );
@@ -7347,7 +7410,7 @@ impl Lowerer<'_, '_> {
             );
             self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, set_status)),
             )
@@ -7439,11 +7502,11 @@ impl Lowerer<'_, '_> {
                 BindingKind::Array { .. } => {
                     self.builder
                         .ins()
-                        .store(MemFlags::new(), length, words, tag_at);
+                        .store(MemFlagsData::new(), length, words, tag_at);
                     if let Some(pointer) = pointer {
                         self.builder
                             .ins()
-                            .store(MemFlags::new(), pointer, words, bits_at);
+                            .store(MemFlagsData::new(), pointer, words, bits_at);
                     }
                 }
                 BindingKind::Length { ty, .. } if moves_border => {
@@ -7454,7 +7517,7 @@ impl Lowerer<'_, '_> {
                     };
                     self.builder
                         .ins()
-                        .store(MemFlags::new(), border, words, bits_at);
+                        .store(MemFlagsData::new(), border, words, bits_at);
                 }
                 _ => {}
             }
@@ -7489,7 +7552,7 @@ impl Lowerer<'_, '_> {
         let header_at = offset(header * mem::size_of::<TraceInputSlot>());
         let flags = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             words,
             header_at + offset(mem::offset_of!(TraceInputSlot, tag)),
         );
@@ -7498,7 +7561,7 @@ impl Lowerer<'_, '_> {
         let is_dense = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, flags, NativeTableHeader::DENSE);
+            .icmp_imm_s(IntCC::Equal, flags, NativeTableHeader::DENSE);
         self.builder
             .ins()
             .brif(is_dense, appendable, &[], holey, &[]);
@@ -7508,14 +7571,14 @@ impl Lowerer<'_, '_> {
         let field = |this: &mut Self, at: i32| {
             this.builder
                 .ins()
-                .load(types::I64, MemFlags::new(), table, at)
+                .load(types::I64, MemFlagsData::new(), table, at)
         };
         let length = field(self, layout.array_length);
         let scalar = matches!(
             ty,
             TraceType::Integer | TraceType::Float | TraceType::Boolean
         );
-        let last = self.builder.ins().iadd_imm(length, 1);
+        let last = self.builder.ins().iadd_imm_s(length, 1);
         let appends = self.builder.ins().icmp(IntCC::Equal, index, last);
         let append = self.builder.create_block();
         let other = self.builder.create_block();
@@ -7544,7 +7607,7 @@ impl Lowerer<'_, '_> {
             self.builder.ins().jump(room, &[]);
             self.builder.switch_to_block(room);
             let pointer = field(self, layout.array_pointer);
-            let scaled = self.builder.ins().ishl_imm(length, 4);
+            let scaled = self.builder.ins().ishl_imm_s(length, 4);
             let slot = self.builder.ins().iadd(pointer, scaled);
             if scalar {
                 self.store_slot(slot, ty, stored);
@@ -7553,18 +7616,20 @@ impl Lowerer<'_, '_> {
             }
             self.builder
                 .ins()
-                .store(MemFlags::new(), last, table, layout.array_length);
+                .store(MemFlagsData::new(), last, table, layout.array_length);
             self.builder
                 .ins()
-                .store(MemFlags::new(), last, table, layout.border);
+                .store(MemFlagsData::new(), last, table, layout.border);
             let control = self.control.expect("entry set the control block");
             let at = offset(mem::offset_of!(TraceControl, appended));
             let count = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), control, at);
-            let more = self.builder.ins().iadd_imm(count, 1);
-            self.builder.ins().store(MemFlags::new(), more, control, at);
+                .load(types::I64, MemFlagsData::new(), control, at);
+            let more = self.builder.ins().iadd_imm_s(count, 1);
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), more, control, at);
             self.store_array_words(header, (last, true), Some(pointer));
             self.builder.ins().jump(done, &[]);
         }
@@ -7572,7 +7637,7 @@ impl Lowerer<'_, '_> {
         // Inside the array: the last slot with nil pops, any slot takes a
         // scalar or a string over one that holds no reference.
         self.builder.switch_to_block(other);
-        let slot_index = self.builder.ins().iadd_imm(index, -1);
+        let slot_index = self.builder.ins().iadd_imm_s(index, -1);
         let inside = self
             .builder
             .ins()
@@ -7581,12 +7646,15 @@ impl Lowerer<'_, '_> {
         self.builder.ins().brif(inside, within, &[], continues, &[]);
         self.builder.switch_to_block(within);
         let pointer = field(self, layout.array_pointer);
-        let scaled = self.builder.ins().ishl_imm(slot_index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(slot_index, 4);
         let slot = self.builder.ins().iadd(pointer, scaled);
-        let old_tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let old_tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         // The tags below the string's are nil, boolean, integer and float:
         // values with nothing to release.
-        let plain = self.builder.ins().icmp_imm(
+        let plain = self.builder.ins().icmp_imm_s(
             IntCC::UnsignedLessThan,
             old_tag,
             i64::from(NATIVE_VALUE_TAG_STRING),
@@ -7616,10 +7684,10 @@ impl Lowerer<'_, '_> {
             // one of the deleted keys the table has not recorded.
             self.builder
                 .ins()
-                .store(MemFlags::new(), slot_index, table, layout.array_length);
+                .store(MemFlagsData::new(), slot_index, table, layout.array_length);
             self.builder
                 .ins()
-                .store(MemFlags::new(), slot_index, table, layout.border);
+                .store(MemFlagsData::new(), slot_index, table, layout.border);
             let pending = field(self, layout.pending_deletions);
             let lower = self
                 .builder
@@ -7628,7 +7696,7 @@ impl Lowerer<'_, '_> {
             let raised = self.builder.ins().select(lower, length, pending);
             self.builder
                 .ins()
-                .store(MemFlags::new(), raised, table, layout.pending_deletions);
+                .store(MemFlagsData::new(), raised, table, layout.pending_deletions);
             self.store_array_words(header, (slot_index, true), None);
         } else if scalar {
             self.store_slot(slot, ty, stored);
@@ -7708,10 +7776,10 @@ impl Lowerer<'_, '_> {
         let field = |this: &mut Self, at: i32| {
             this.builder
                 .ins()
-                .load(types::I64, MemFlags::new(), table, at)
+                .load(types::I64, MemFlagsData::new(), table, at)
         };
         let length = field(self, layout.array_length);
-        let slot_index = self.builder.ins().iadd_imm(index, -1);
+        let slot_index = self.builder.ins().iadd_imm_s(index, -1);
         let inside = self
             .builder
             .ins()
@@ -7723,17 +7791,20 @@ impl Lowerer<'_, '_> {
         // Inside the array part.
         self.builder.switch_to_block(within);
         let border = field(self, layout.border);
-        let successor = self.builder.ins().iadd_imm(border, 1);
+        let successor = self.builder.ins().iadd_imm_s(border, 1);
         let moves = self.builder.ins().icmp(IntCC::Equal, index, successor);
         let fills = self.builder.create_block();
         self.builder.ins().brif(moves, continues, &[], fills, &[]);
         self.builder.switch_to_block(fills);
         let pointer = field(self, layout.array_pointer);
-        let scaled = self.builder.ins().ishl_imm(slot_index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(slot_index, 4);
         let slot = self.builder.ins().iadd(pointer, scaled);
-        let old_tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let old_tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         // The tags below the string's hold nothing to release.
-        let plain = self.builder.ins().icmp_imm(
+        let plain = self.builder.ins().icmp_imm_s(
             IntCC::UnsignedLessThan,
             old_tag,
             i64::from(NATIVE_VALUE_TAG_STRING),
@@ -7758,7 +7829,7 @@ impl Lowerer<'_, '_> {
             this.builder.switch_to_block(next);
         };
         // Two or more past the end: the key after the last is an append.
-        let last = self.builder.ins().iadd_imm(length, 1);
+        let last = self.builder.ins().iadd_imm_s(length, 1);
         let far = self
             .builder
             .ins()
@@ -7767,13 +7838,13 @@ impl Lowerer<'_, '_> {
         let reach = self
             .builder
             .ins()
-            .iadd_imm(length, NATIVE_BOOLEAN_GROWTH_REACH as i64);
+            .iadd_imm_s(length, NATIVE_BOOLEAN_GROWTH_REACH as i64);
         let near = self
             .builder
             .ins()
             .icmp(IntCC::SignedLessThanOrEqual, index, reach);
         check(self, near);
-        let started = self.builder.ins().icmp_imm(IntCC::NotEqual, length, 0);
+        let started = self.builder.ins().icmp_imm_s(IntCC::NotEqual, length, 0);
         check(self, started);
         let capacity = field(self, layout.array_capacity);
         let fits = self
@@ -7802,31 +7873,33 @@ impl Lowerer<'_, '_> {
             .icmp(IntCC::UnsignedLessThan, current, slot_index);
         self.builder.ins().brif(more, body, &[], filled, &[]);
         self.builder.switch_to_block(body);
-        let scaled = self.builder.ins().ishl_imm(current, 4);
+        let scaled = self.builder.ins().ishl_imm_s(current, 4);
         let hole = self.builder.ins().iadd(pointer, scaled);
         let nil = self
             .builder
             .ins()
             .iconst(types::I8, i64::from(NATIVE_VALUE_TAG_NIL));
-        self.builder.ins().store(MemFlags::new(), nil, hole, 0);
-        let next = self.builder.ins().iadd_imm(current, 1);
+        self.builder.ins().store(MemFlagsData::new(), nil, hole, 0);
+        let next = self.builder.ins().iadd_imm_s(current, 1);
         self.builder.ins().jump(fill, &[next.into()]);
         self.builder.switch_to_block(filled);
-        let scaled = self.builder.ins().ishl_imm(slot_index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(slot_index, 4);
         let slot = self.builder.ins().iadd(pointer, scaled);
         self.store_slot(slot, TraceType::Boolean, stored);
         self.builder
             .ins()
-            .store(MemFlags::new(), index, table, layout.array_length);
+            .store(MemFlagsData::new(), index, table, layout.array_length);
         let control = self.control.expect("entry set the control block");
         let at = offset(mem::offset_of!(TraceControl, appended));
         let count = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), control, at);
+            .load(types::I64, MemFlagsData::new(), control, at);
         let added = self.builder.ins().isub(index, length);
         let more = self.builder.ins().iadd(count, added);
-        self.builder.ins().store(MemFlags::new(), more, control, at);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), more, control, at);
         self.store_array_words(header, (index, false), Some(pointer));
         self.builder.ins().jump(done, &[]);
     }
@@ -7840,10 +7913,13 @@ impl Lowerer<'_, '_> {
             _ => NATIVE_VALUE_TAG_BOOLEAN,
         };
         let tag = self.builder.ins().iconst(types::I8, i64::from(tag));
-        self.builder.ins().store(MemFlags::new(), tag, slot, 0);
-        self.builder
-            .ins()
-            .store(MemFlags::new(), value, slot, NATIVE_VALUE_PAYLOAD_OFFSET);
+        self.builder.ins().store(MemFlagsData::new(), tag, slot, 0);
+        self.builder.ins().store(
+            MemFlagsData::new(),
+            value,
+            slot,
+            NATIVE_VALUE_PAYLOAD_OFFSET,
+        );
     }
 
     /// Has the VM store the string `value` into the array slot at address
@@ -7861,13 +7937,13 @@ impl Lowerer<'_, '_> {
         let (tag, bits) = self.scalar_word(ty, value);
         let entry = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, store_entry)),
         );
         let context = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, host_context)),
         );
@@ -7926,7 +8002,7 @@ impl Lowerer<'_, '_> {
         self.hash_call(binding, key);
         let tag = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(
                 mem::offset_of!(TraceControl, hash_result) + mem::offset_of!(TraceInputSlot, tag),
@@ -7936,7 +8012,7 @@ impl Lowerer<'_, '_> {
         let matches = if self.forced_guard == Some((self.member, guard.index())) {
             self.builder.ins().iconst(types::I8, 0)
         } else {
-            self.builder.ins().icmp_imm(IntCC::Equal, tag, wanted)
+            self.builder.ins().icmp_imm_s(IntCC::Equal, tag, wanted)
         };
         let pass = self.builder.create_block();
         let fail = self.builder.create_block();
@@ -7950,7 +8026,7 @@ impl Lowerer<'_, '_> {
         }
         let bits = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(
                 mem::offset_of!(TraceControl, hash_result) + mem::offset_of!(TraceInputSlot, bits),
@@ -7960,7 +8036,7 @@ impl Lowerer<'_, '_> {
             TraceType::Float => self
                 .builder
                 .ins()
-                .bitcast(types::F64, MemFlags::new(), bits),
+                .bitcast(types::F64, MemFlagsData::new(), bits),
             TraceType::Boolean => self.builder.ins().ireduce(types::I8, bits),
             _ => bits,
         })
@@ -7986,18 +8062,18 @@ impl Lowerer<'_, '_> {
         let key_bits = if key_ty == TraceType::Float {
             self.builder
                 .ins()
-                .bitcast(types::I64, MemFlags::new(), key_bits)
+                .bitcast(types::I64, MemFlagsData::new(), key_bits)
         } else {
             key_bits
         };
         let binding_value = self.builder.ins().iconst(types::I64, i64::from(binding));
         let dispatch = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, tables)),
         );
-        let out = self.builder.ins().iadd_imm(
+        let out = self.builder.ins().iadd_imm_s(
             control,
             i64::from(offset(mem::offset_of!(TraceControl, hash_result))),
         );
@@ -8045,17 +8121,17 @@ impl Lowerer<'_, '_> {
         self.builder.switch_to_block(have_index);
         let payload = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             key_slot,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
-        let data = self.builder.ins().iadd_imm(
+        let data = self.builder.ins().iadd_imm_s(
             payload,
             i64::try_from(NATIVE_STRING_STORAGE_OFFSET).expect("small"),
         );
         let hash = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             data,
             i32::try_from(NATIVE_STRING_HASH_OFFSET).expect("small"),
         );
@@ -8067,7 +8143,7 @@ impl Lowerer<'_, '_> {
         let start = self
             .builder
             .ins()
-            .ushr_imm(hash, i64::from(NATIVE_PROBE_SHIFT));
+            .ushr_imm_s(hash, i64::from(NATIVE_PROBE_SHIFT));
         let start = self.builder.ins().band(start, mask);
         self.builder.ins().jump(probing, &[BlockArg::Value(start)]);
 
@@ -8076,11 +8152,11 @@ impl Lowerer<'_, '_> {
         let offset_bytes = self
             .builder
             .ins()
-            .imul_imm(at, i64::try_from(NATIVE_PROBE_SLOT_SIZE).expect("small"));
+            .imul_imm_s(at, i64::try_from(NATIVE_PROBE_SLOT_SIZE).expect("small"));
         let bucket = self.builder.ins().iadd(slots, offset_bytes);
         let stored = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             bucket,
             i32::try_from(NATIVE_PROBE_SLOT_KEY).expect("small"),
         );
@@ -8089,7 +8165,7 @@ impl Lowerer<'_, '_> {
         self.builder.switch_to_block(occupied);
         let stored_hash = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             bucket,
             i32::try_from(NATIVE_PROBE_SLOT_HASH).expect("small"),
         );
@@ -8108,8 +8184,11 @@ impl Lowerer<'_, '_> {
         // words are, and a long key needs a byte comparison, which the
         // helper does. A long stored string is no inline string's equal.
         self.builder.switch_to_block(compare);
-        let key_form = self.builder.ins().load(types::I8, MemFlags::new(), data, 0);
-        let key_inline = self.builder.ins().icmp_imm(
+        let key_form = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), data, 0);
+        let key_inline = self.builder.ins().icmp_imm_s(
             IntCC::Equal,
             key_form,
             i64::from(NATIVE_STRING_INLINE_TAG),
@@ -8124,11 +8203,11 @@ impl Lowerer<'_, '_> {
             let ours = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), data, at);
+                .load(types::I64, MemFlagsData::new(), data, at);
             let theirs = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), stored, at);
+                .load(types::I64, MemFlagsData::new(), stored, at);
             let same = self.builder.ins().icmp(IntCC::Equal, ours, theirs);
             all_equal = Some(match all_equal {
                 None => same,
@@ -8141,7 +8220,7 @@ impl Lowerer<'_, '_> {
             .brif(all_equal, hit, &[BlockArg::Value(bucket)], next, &[]);
 
         self.builder.switch_to_block(next);
-        let after = self.builder.ins().iadd_imm(at, 1);
+        let after = self.builder.ins().iadd_imm_s(at, 1);
         let after = self.builder.ins().band(after, mask);
         self.builder.ins().jump(probing, &[BlockArg::Value(after)]);
         data
@@ -8202,25 +8281,25 @@ impl Lowerer<'_, '_> {
         let bucket = self.builder.block_params(hit)[0];
         let value = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             bucket,
             i32::try_from(NATIVE_PROBE_SLOT_VALUE).expect("small"),
         );
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::new(), value, 0);
+            .load(types::I8, MemFlagsData::new(), value, 0);
         let typed = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(wanted_native));
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(wanted_native));
         self.builder.ins().brif(typed, hit_typed, &[], fail, &[]);
         self.builder.switch_to_block(hit_typed);
         match result_ty {
             Some(ty) => {
                 let loaded = self.builder.ins().load(
                     ty,
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     value,
                     NATIVE_VALUE_PAYLOAD_OFFSET,
                 );
@@ -8247,7 +8326,7 @@ impl Lowerer<'_, '_> {
         self.hash_call(binding, key);
         let answer = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(
                 mem::offset_of!(TraceControl, hash_result) + mem::offset_of!(TraceInputSlot, tag),
@@ -8256,13 +8335,13 @@ impl Lowerer<'_, '_> {
         let matches = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, answer, wanted_entry);
+            .icmp_imm_s(IntCC::Equal, answer, wanted_entry);
         self.builder.ins().brif(matches, slow_typed, &[], fail, &[]);
         self.builder.switch_to_block(slow_typed);
         if let Some(ty) = result_ty {
             let bits = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(
                     mem::offset_of!(TraceControl, hash_result)
@@ -8273,7 +8352,7 @@ impl Lowerer<'_, '_> {
                 types::F64 => self
                     .builder
                     .ins()
-                    .bitcast(types::F64, MemFlags::new(), bits),
+                    .bitcast(types::F64, MemFlagsData::new(), bits),
                 types::I8 => self.builder.ins().ireduce(types::I8, bits),
                 _ => bits,
             };
@@ -8308,13 +8387,13 @@ impl Lowerer<'_, '_> {
     ) {
         let entry = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, host_entry)),
         );
         let context = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, host_context)),
         );
@@ -8430,7 +8509,7 @@ impl Lowerer<'_, '_> {
         let value_at = self.value(borrowed);
         let payload = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             value_at,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
@@ -8440,15 +8519,15 @@ impl Lowerer<'_, '_> {
             let held = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), payload, at);
-            let apart = self.builder.ins().bxor_imm(held, constant.cast_signed());
+                .load(types::I64, MemFlagsData::new(), payload, at);
+            let apart = self.builder.ins().bxor_imm_s(held, constant.cast_signed());
             different = Some(match different {
                 None => apart,
                 Some(before) => self.builder.ins().bor(before, apart),
             });
         }
         let different = different.expect("an inline string has words");
-        self.builder.ins().icmp_imm(IntCC::Equal, different, 0)
+        self.builder.ins().icmp_imm_s(IntCC::Equal, different, 0)
     }
 
     /// `==` of two strings by the words of their storage, the helper's answer
@@ -8483,12 +8562,14 @@ impl Lowerer<'_, '_> {
                 value
             } else {
                 let load = |lowerer: &mut Self, field: usize| {
-                    lowerer
-                        .builder
-                        .ins()
-                        .load(types::I64, MemFlags::new(), control, offset(field))
+                    lowerer.builder.ins().load(
+                        types::I64,
+                        MemFlagsData::new(),
+                        control,
+                        offset(field),
+                    )
                 };
-                let root = self.builder.ins().icmp_imm(
+                let root = self.builder.ins().icmp_imm_s(
                     IntCC::UnsignedGreaterThanOrEqual,
                     value,
                     ROOT_STRING_LANE_BASE.cast_signed(),
@@ -8512,18 +8593,18 @@ impl Lowerer<'_, '_> {
                     .builder
                     .ins()
                     .icmp(IntCC::UnsignedLessThan, index, limit);
-                let present = self.builder.ins().icmp_imm(IntCC::NotEqual, base, 0);
+                let present = self.builder.ins().icmp_imm_s(IntCC::NotEqual, base, 0);
                 let readable = self.builder.ins().band(inside, present);
                 let read = self.builder.create_block();
                 self.builder.ins().brif(readable, read, &[], slow, &[]);
                 self.builder.switch_to_block(read);
-                let scaled = self.builder.ins().ishl_imm(index, 4);
+                let scaled = self.builder.ins().ishl_imm_s(index, 4);
                 let at = self.builder.ins().iadd(base, scaled);
                 let tag = self
                     .builder
                     .ins()
-                    .uload8(types::I64, MemFlags::new(), at, 0);
-                let string = self.builder.ins().icmp_imm(
+                    .uload8(types::I64, MemFlagsData::new(), at, 0);
+                let string = self.builder.ins().icmp_imm_s(
                     IntCC::Equal,
                     tag,
                     i64::from(NATIVE_VALUE_TAG_STRING),
@@ -8535,7 +8616,7 @@ impl Lowerer<'_, '_> {
             };
             storages[position] = Some(self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 value_at,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
             ));
@@ -8550,11 +8631,11 @@ impl Lowerer<'_, '_> {
             let ours = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), left, at);
+                .load(types::I64, MemFlagsData::new(), left, at);
             let theirs = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), right, at);
+                .load(types::I64, MemFlagsData::new(), right, at);
             if word == 0 {
                 firsts = [Some(ours), Some(theirs)];
             }
@@ -8565,15 +8646,15 @@ impl Lowerer<'_, '_> {
             });
         }
         let different = different.expect("an inline string has words");
-        let equal = self.builder.ins().icmp_imm(IntCC::Equal, different, 0);
+        let equal = self.builder.ins().icmp_imm_s(IntCC::Equal, different, 0);
         // The form byte comes first: two heap strings in two allocations need
         // their bytes compared.
         let [Some(ours), Some(theirs)] = firsts else {
             unreachable!("a first word each");
         };
         let forms = self.builder.ins().band(ours, theirs);
-        let both_heap = self.builder.ins().band_imm(forms, 0xff);
-        let both_heap = self.builder.ins().icmp_imm(IntCC::NotEqual, both_heap, 0);
+        let both_heap = self.builder.ins().band_imm_s(forms, 0xff);
+        let both_heap = self.builder.ins().icmp_imm_s(IntCC::NotEqual, both_heap, 0);
         let apart = self.builder.ins().icmp(IntCC::NotEqual, left, right);
         let undecided = self.builder.ins().band(both_heap, apart);
         self.builder
@@ -8660,22 +8741,22 @@ impl Lowerer<'_, '_> {
         // The helper makes the store when the table has no slots to name, or
         // (for a table stored) when the collector's barrier may be needed or
         // the host gave no bank to read the table's lane from.
-        let mut ready = self.builder.ins().icmp_imm(IntCC::NotEqual, slots, 0);
+        let mut ready = self.builder.ins().icmp_imm_s(IntCC::NotEqual, slots, 0);
         let bank = if ty == TraceType::Table {
             let idle = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, barrier_idle)),
             );
             let bank = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, bank)),
             );
-            let idle = self.builder.ins().icmp_imm(IntCC::NotEqual, idle, 0);
-            let banked = self.builder.ins().icmp_imm(IntCC::NotEqual, bank, 0);
+            let idle = self.builder.ins().icmp_imm_s(IntCC::NotEqual, idle, 0);
+            let banked = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bank, 0);
             let both = self.builder.ins().band(idle, banked);
             ready = self.builder.ins().band(ready, both);
             Some(bank)
@@ -8691,16 +8772,16 @@ impl Lowerer<'_, '_> {
         if let Some(bank) = bank {
             // The table is the value of its lane: both words of it move.
             let lane = value;
-            let from = self.builder.ins().ishl_imm(lane, 4);
+            let from = self.builder.ins().ishl_imm_s(lane, 4);
             let from = self.builder.ins().iadd(bank, from);
             for word in [0, 8] {
                 let copied = self
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), from, word);
+                    .load(types::I64, MemFlagsData::new(), from, word);
                 self.builder
                     .ins()
-                    .store(MemFlags::new(), copied, slots, at + word);
+                    .store(MemFlagsData::new(), copied, slots, at + word);
             }
         } else {
             let tag = match ty {
@@ -8709,9 +8790,11 @@ impl Lowerer<'_, '_> {
                 _ => NATIVE_VALUE_TAG_BOOLEAN,
             };
             let tag = self.builder.ins().iconst(types::I8, i64::from(tag));
-            self.builder.ins().store(MemFlags::new(), tag, slots, at);
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), tag, slots, at);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 value,
                 slots,
                 at + NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -8721,11 +8804,11 @@ impl Lowerer<'_, '_> {
         let total = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), control, counted);
-        let more = self.builder.ins().iadd_imm(total, 1);
+            .load(types::I64, MemFlagsData::new(), control, counted);
+        let more = self.builder.ins().iadd_imm_s(total, 1);
         self.builder
             .ins()
-            .store(MemFlags::new(), more, control, counted);
+            .store(MemFlagsData::new(), more, control, counted);
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(by_helper);
         self.call_helper_call(HelperId::TABLE_INIT, args, None, guard, fuel, false)?;
@@ -8842,10 +8925,10 @@ impl Lowerer<'_, '_> {
         let open = if helper == HelperId::SET_PRESENT {
             self.builder
                 .ins()
-                .icmp_imm(IntCC::SignedGreaterThanOrEqual, mask, 0)
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mask, 0)
         } else {
-            let flag = self.builder.ins().band_imm(mask, PROBE_NO_TOMBSTONES);
-            self.builder.ins().icmp_imm(IntCC::Equal, flag, 0)
+            let flag = self.builder.ins().band_imm_s(mask, PROBE_NO_TOMBSTONES);
+            self.builder.ins().icmp_imm_s(IntCC::Equal, flag, 0)
         };
         self.builder.ins().brif(open, allowed, &[], slow, &[]);
         self.builder.switch_to_block(allowed);
@@ -8856,8 +8939,11 @@ impl Lowerer<'_, '_> {
             // lookups answer: the VM's. An inline string has its bytes
             // after the tag and the length, zero-padded; a long one is the
             // VM's too.
-            let form = self.builder.ins().load(types::I8, MemFlags::new(), data, 0);
-            let inline = self.builder.ins().icmp_imm(
+            let form = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlagsData::new(), data, 0);
+            let inline = self.builder.ins().icmp_imm_s(
                 IntCC::Equal,
                 form,
                 i64::from(NATIVE_STRING_INLINE_TAG),
@@ -8868,21 +8954,24 @@ impl Lowerer<'_, '_> {
             let first = self
                 .builder
                 .ins()
-                .load(types::I16, MemFlags::new(), data, 2);
-            let plain = self.builder.ins().icmp_imm(IntCC::NotEqual, first, 0x5f5f);
+                .load(types::I16, MemFlagsData::new(), data, 2);
+            let plain = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, first, 0x5f5f);
             self.builder.ins().brif(plain, keyed, &[], slow, &[]);
         }
         self.builder.switch_to_block(keyed);
         let entry = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             bucket,
             i32::try_from(NATIVE_PROBE_SLOT_VALUE).expect("small"),
         );
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::new(), entry, 0);
+            .load(types::I8, MemFlagsData::new(), entry, 0);
         let fits = match (helper, stored) {
             (HelperId::SET_PRESENT, Some((_, ty))) => {
                 let wanted = match ty {
@@ -8892,19 +8981,19 @@ impl Lowerer<'_, '_> {
                 };
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, tag, i64::from(wanted))
+                    .icmp_imm_s(IntCC::Equal, tag, i64::from(wanted))
             }
             (HelperId::SET_REVIVE, _) => {
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL))
+                    .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL))
             }
             _ => {
                 // A number, an integer or a boolean: the tags 1 to 3.
-                let shifted = self.builder.ins().iadd_imm(tag, -1);
+                let shifted = self.builder.ins().iadd_imm_s(tag, -1);
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::UnsignedLessThan, shifted, 3)
+                    .icmp_imm_s(IntCC::UnsignedLessThan, shifted, 3)
             }
         };
         self.builder.ins().brif(fits, typed, &[], slow, &[]);
@@ -8913,7 +9002,7 @@ impl Lowerer<'_, '_> {
         match (helper, stored) {
             (HelperId::SET_PRESENT, Some((value, _))) => {
                 self.builder.ins().store(
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     value,
                     entry,
                     NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -8922,23 +9011,23 @@ impl Lowerer<'_, '_> {
             (_, stored) => {
                 // The table's live-entry counter sits in the header slot
                 // after the index, whose size the mask's low bits give.
-                let slots_mask = self.builder.ins().band_imm(mask, PROBE_NO_TOMBSTONES - 1);
-                let header = self.builder.ins().iadd_imm(slots_mask, 1);
-                let header = self.builder.ins().imul_imm(
+                let slots_mask = self.builder.ins().band_imm_s(mask, PROBE_NO_TOMBSTONES - 1);
+                let header = self.builder.ins().iadd_imm_s(slots_mask, 1);
+                let header = self.builder.ins().imul_imm_s(
                     header,
                     i64::try_from(NATIVE_PROBE_SLOT_SIZE).expect("small"),
                 );
                 let header = self.builder.ins().iadd(slots, header);
                 let counter = self.builder.ins().load(
                     types::I64,
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     header,
                     i32::try_from(NATIVE_PROBE_SLOT_HASH).expect("small"),
                 );
                 let live = self
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), counter, 0);
+                    .load(types::I64, MemFlagsData::new(), counter, 0);
                 if let Some((value, ty)) = stored {
                     let new_tag = match ty {
                         TraceType::Float => NATIVE_VALUE_TAG_NUMBER,
@@ -8946,23 +9035,29 @@ impl Lowerer<'_, '_> {
                         _ => NATIVE_VALUE_TAG_BOOLEAN,
                     };
                     self.builder.ins().store(
-                        MemFlags::new(),
+                        MemFlagsData::new(),
                         value,
                         entry,
                         NATIVE_VALUE_PAYLOAD_OFFSET,
                     );
                     let new_tag = self.builder.ins().iconst(types::I8, i64::from(new_tag));
-                    self.builder.ins().store(MemFlags::new(), new_tag, entry, 0);
-                    let more = self.builder.ins().iadd_imm(live, 1);
-                    self.builder.ins().store(MemFlags::new(), more, counter, 0);
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), new_tag, entry, 0);
+                    let more = self.builder.ins().iadd_imm_s(live, 1);
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), more, counter, 0);
                 } else {
                     let nil = self
                         .builder
                         .ins()
                         .iconst(types::I8, i64::from(NATIVE_VALUE_TAG_NIL));
-                    self.builder.ins().store(MemFlags::new(), nil, entry, 0);
-                    let fewer = self.builder.ins().iadd_imm(live, -1);
-                    self.builder.ins().store(MemFlags::new(), fewer, counter, 0);
+                    self.builder.ins().store(MemFlagsData::new(), nil, entry, 0);
+                    let fewer = self.builder.ins().iadd_imm_s(live, -1);
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), fewer, counter, 0);
                 }
             }
         }
@@ -9049,88 +9144,102 @@ impl Lowerer<'_, '_> {
         // The same tests the delete's native code makes.
         self.builder.switch_to_block(hit);
         let bucket = self.builder.block_params(hit)[0];
-        let flag = self.builder.ins().band_imm(mask, PROBE_NO_TOMBSTONES);
-        let open = self.builder.ins().icmp_imm(IntCC::Equal, flag, 0);
+        let flag = self.builder.ins().band_imm_s(mask, PROBE_NO_TOMBSTONES);
+        let open = self.builder.ins().icmp_imm_s(IntCC::Equal, flag, 0);
         self.builder.ins().brif(open, allowed, &[], slow, &[]);
         self.builder.switch_to_block(allowed);
-        let form = self.builder.ins().load(types::I8, MemFlags::new(), data, 0);
+        let form = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), data, 0);
         let inline =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, form, i64::from(NATIVE_STRING_INLINE_TAG));
+                .icmp_imm_s(IntCC::Equal, form, i64::from(NATIVE_STRING_INLINE_TAG));
         self.builder.ins().brif(inline, inline_key, &[], slow, &[]);
         self.builder.switch_to_block(inline_key);
         let first = self
             .builder
             .ins()
-            .load(types::I16, MemFlags::new(), data, 2);
-        let plain = self.builder.ins().icmp_imm(IntCC::NotEqual, first, 0x5f5f);
+            .load(types::I16, MemFlagsData::new(), data, 2);
+        let plain = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, first, 0x5f5f);
         self.builder.ins().brif(plain, keyed, &[], slow, &[]);
 
         self.builder.switch_to_block(keyed);
         let entry = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             bucket,
             i32::try_from(NATIVE_PROBE_SLOT_VALUE).expect("small"),
         );
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::new(), entry, 0);
-        let shifted = self.builder.ins().iadd_imm(tag, -1);
+            .load(types::I8, MemFlagsData::new(), entry, 0);
+        let shifted = self.builder.ins().iadd_imm_s(tag, -1);
         let live = self
             .builder
             .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, shifted, 3);
+            .icmp_imm_s(IntCC::UnsignedLessThan, shifted, 3);
         self.builder
             .ins()
             .brif(live, overwrite, &[], nil_check, &[]);
 
         self.builder.switch_to_block(overwrite);
-        self.builder
-            .ins()
-            .store(MemFlags::new(), stored, entry, NATIVE_VALUE_PAYLOAD_OFFSET);
+        self.builder.ins().store(
+            MemFlagsData::new(),
+            stored,
+            entry,
+            NATIVE_VALUE_PAYLOAD_OFFSET,
+        );
         let new_tag_value = self.builder.ins().iconst(types::I8, i64::from(new_tag));
         self.builder
             .ins()
-            .store(MemFlags::new(), new_tag_value, entry, 0);
+            .store(MemFlagsData::new(), new_tag_value, entry, 0);
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(nil_check);
         let nil = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
         self.builder.ins().brif(nil, revive, &[], slow, &[]);
 
         self.builder.switch_to_block(revive);
-        let slots_mask = self.builder.ins().band_imm(mask, PROBE_NO_TOMBSTONES - 1);
-        let header = self.builder.ins().iadd_imm(slots_mask, 1);
-        let header = self.builder.ins().imul_imm(
+        let slots_mask = self.builder.ins().band_imm_s(mask, PROBE_NO_TOMBSTONES - 1);
+        let header = self.builder.ins().iadd_imm_s(slots_mask, 1);
+        let header = self.builder.ins().imul_imm_s(
             header,
             i64::try_from(NATIVE_PROBE_SLOT_SIZE).expect("small"),
         );
         let header = self.builder.ins().iadd(slots, header);
         let counter = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             header,
             i32::try_from(NATIVE_PROBE_SLOT_HASH).expect("small"),
         );
         let live_count = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), counter, 0);
-        self.builder
-            .ins()
-            .store(MemFlags::new(), stored, entry, NATIVE_VALUE_PAYLOAD_OFFSET);
+            .load(types::I64, MemFlagsData::new(), counter, 0);
+        self.builder.ins().store(
+            MemFlagsData::new(),
+            stored,
+            entry,
+            NATIVE_VALUE_PAYLOAD_OFFSET,
+        );
         let new_tag_value = self.builder.ins().iconst(types::I8, i64::from(new_tag));
         self.builder
             .ins()
-            .store(MemFlags::new(), new_tag_value, entry, 0);
-        let more = self.builder.ins().iadd_imm(live_count, 1);
-        self.builder.ins().store(MemFlags::new(), more, counter, 0);
+            .store(MemFlagsData::new(), new_tag_value, entry, 0);
+        let more = self.builder.ins().iadd_imm_s(live_count, 1);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), more, counter, 0);
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(miss);
@@ -9254,19 +9363,19 @@ impl Lowerer<'_, '_> {
         let attempt = self.builder.create_block();
         let bank = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, bank)),
         );
         self.builder.ins().brif(bank, attempt, &[], slow, &[]);
         self.builder.switch_to_block(attempt);
         let lane = self.value(args[1]);
-        let at = self.builder.ins().ishl_imm(lane, 4);
+        let at = self.builder.ins().ishl_imm_s(lane, 4);
         let lane_at = self.builder.ins().iadd(bank, at);
         let tag = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::new(), lane_at, 0);
+            .load(types::I8, MemFlagsData::new(), lane_at, 0);
         // Where a step the array part does not take goes.
         let hash_attempt = self.builder.create_block();
         let number_tag = if step.integer {
@@ -9277,10 +9386,10 @@ impl Lowerer<'_, '_> {
         let view_at = step.cursor_lane.then(|| {
             // The description of the hash part's snapshot: the address the
             // lane two after the control lane holds.
-            let lane_two = self.builder.ins().iadd_imm(lane_at, 32);
+            let lane_two = self.builder.ins().iadd_imm_s(lane_at, 32);
             self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 lane_two,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
             )
@@ -9291,7 +9400,7 @@ impl Lowerer<'_, '_> {
             if let Some(view) = view_at {
                 let pending = self.builder.ins().load(
                     types::I64,
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     view,
                     i32::try_from(mem::offset_of!(crate::runtime::NativeCursor, pending))
                         .expect("small offset"),
@@ -9309,14 +9418,14 @@ impl Lowerer<'_, '_> {
             let is_nil =
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+                    .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
             self.builder.ins().brif(is_nil, start, &[], keyed, &[]);
             // A key of the array part: a whole number inside it.
             self.builder.switch_to_block(keyed);
             let is_number = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::Equal, tag, i64::from(number_tag));
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(number_tag));
             let numbered = self.builder.create_block();
             self.builder
                 .ins()
@@ -9324,27 +9433,27 @@ impl Lowerer<'_, '_> {
             self.builder.switch_to_block(numbered);
             let key = self.builder.ins().load(
                 if step.integer { types::I64 } else { types::F64 },
-                MemFlags::new(),
+                MemFlagsData::new(),
                 lane_at,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
             );
             let index =
                 self.checked_key_index(key, !step.integer, (length, length_float), hash_attempt);
             // The slot of the key holds a value.
-            let scaled = self.builder.ins().ishl_imm(index, 4);
+            let scaled = self.builder.ins().ishl_imm_s(index, 4);
             let key_slot = self.builder.ins().iadd(base, scaled);
             let slot_tag = self
                 .builder
                 .ins()
-                .load(types::I8, MemFlags::new(), key_slot, 0);
-            let hole = self.builder.ins().icmp_imm(
+                .load(types::I8, MemFlagsData::new(), key_slot, 0);
+            let hole = self.builder.ins().icmp_imm_s(
                 IntCC::Equal,
                 slot_tag,
                 i64::from(NATIVE_VALUE_TAG_NIL),
             );
             self.builder.ins().brif(hole, hash_attempt, &[], held, &[]);
             self.builder.switch_to_block(held);
-            let next = self.builder.ins().iadd_imm(index, 1);
+            let next = self.builder.ins().iadd_imm_s(index, 1);
             let scan = self.builder.create_block();
             self.builder.append_block_param(scan, types::I64);
             self.builder.ins().jump(scan, &[BlockArg::Value(next)]);
@@ -9362,16 +9471,16 @@ impl Lowerer<'_, '_> {
             // The value is of the kind the call wants, and its place is free.
             let value_lane = self.expect_step_value(&step, element, lane_at, hash_attempt);
             // Every check passed: the stores, and the results.
-            let number = self.builder.ins().iadd_imm(index, 1);
+            let number = self.builder.ins().iadd_imm_s(index, 1);
             let float_number =
                 (!step.integer).then(|| self.builder.ins().fcvt_from_sint(types::F64, number));
             let number = float_number.unwrap_or(number);
             let stored_tag = self.builder.ins().iconst(types::I8, i64::from(number_tag));
             self.builder
                 .ins()
-                .store(MemFlags::new(), stored_tag, lane_at, 0);
+                .store(MemFlagsData::new(), stored_tag, lane_at, 0);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 number,
                 lane_at,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -9379,7 +9488,7 @@ impl Lowerer<'_, '_> {
             if let Some(view) = view_at {
                 // The lane no longer holds a key of the hash part.
                 let off = self.builder.ins().iconst(types::I64, 0);
-                self.builder.ins().store(MemFlags::new(), off, view, 0);
+                self.builder.ins().store(MemFlagsData::new(), off, view, 0);
             }
             let gave = self.step_results(&step, found_slot, number, value_lane, element);
             self.builder.ins().jump(merge, &gave);
@@ -9430,7 +9539,7 @@ impl Lowerer<'_, '_> {
             let right = this
                 .builder
                 .ins()
-                .icmp_imm(IntCC::Equal, element, i64::from(tag));
+                .icmp_imm_s(IntCC::Equal, element, i64::from(tag));
             let proceed = this.builder.create_block();
             this.builder.ins().brif(right, proceed, &[], fail, &[]);
             this.builder.switch_to_block(proceed);
@@ -9443,17 +9552,17 @@ impl Lowerer<'_, '_> {
             BoxedValue::Lane => {
                 // The lane after the control lane takes a copy of a number or
                 // a boolean, over a value that holds no count either.
-                let scalar = self.builder.ins().icmp_imm(
+                let scalar = self.builder.ins().icmp_imm_s(
                     IntCC::UnsignedLessThanOrEqual,
                     element,
                     i64::from(NATIVE_VALUE_TAG_NUMBER),
                 );
-                let next_lane = self.builder.ins().iadd_imm(lane_at, 16);
+                let next_lane = self.builder.ins().iadd_imm_s(lane_at, 16);
                 let old = self
                     .builder
                     .ins()
-                    .load(types::I8, MemFlags::new(), next_lane, 0);
-                let free = self.builder.ins().icmp_imm(
+                    .load(types::I8, MemFlagsData::new(), next_lane, 0);
+                let free = self.builder.ins().icmp_imm_s(
                     IntCC::UnsignedLessThanOrEqual,
                     old,
                     i64::from(NATIVE_VALUE_TAG_NUMBER),
@@ -9483,15 +9592,15 @@ impl Lowerer<'_, '_> {
         if let Some(next_lane) = value_lane {
             let payload = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 slot,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
             );
             self.builder
                 .ins()
-                .store(MemFlags::new(), element, next_lane, 0);
+                .store(MemFlagsData::new(), element, next_lane, 0);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 payload,
                 next_lane,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
@@ -9510,7 +9619,7 @@ impl Lowerer<'_, '_> {
             let loaded =
                 self.builder
                     .ins()
-                    .load(ty, MemFlags::new(), slot, NATIVE_VALUE_PAYLOAD_OFFSET);
+                    .load(ty, MemFlagsData::new(), slot, NATIVE_VALUE_PAYLOAD_OFFSET);
             gave.push(BlockArg::Value(loaded));
         }
         gave
@@ -9530,7 +9639,7 @@ impl Lowerer<'_, '_> {
         let field = |offset: usize| i32::try_from(offset).expect("small offset");
         let in_sync = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             view,
             field(mem::offset_of!(crate::runtime::NativeCursor, in_sync)),
         );
@@ -9539,27 +9648,27 @@ impl Lowerer<'_, '_> {
         self.builder.switch_to_block(go);
         let slots = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             view,
             field(mem::offset_of!(crate::runtime::NativeCursor, slots)),
         );
         let len = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             view,
             field(mem::offset_of!(crate::runtime::NativeCursor, len)),
         );
         let position_at = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             view,
             field(mem::offset_of!(crate::runtime::NativeCursor, position)),
         );
         let position = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), position_at, 0);
-        let first = self.builder.ins().iadd_imm(position, 1);
+            .load(types::I64, MemFlagsData::new(), position_at, 0);
+        let first = self.builder.ins().iadd_imm_s(position, 1);
         let found = self.scan_cursor((slots, len), first, slow);
         let (index, entry, element, value_at) = {
             let params = self.builder.block_params(found);
@@ -9570,18 +9679,18 @@ impl Lowerer<'_, '_> {
         // loop does not read it.
         let key_bits = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             entry,
             i32::try_from(crate::runtime::NATIVE_CURSOR_SLOT_KEY_BITS).expect("small offset"),
         );
         if step.key.is_some() {
             let key_tag = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 entry,
                 i32::try_from(crate::runtime::NATIVE_CURSOR_SLOT_KEY_TAG).expect("small offset"),
             );
-            let is_integer = self.builder.ins().icmp_imm(
+            let is_integer = self.builder.ins().icmp_imm_s(
                 IntCC::Equal,
                 key_tag,
                 i64::from(NATIVE_VALUE_TAG_INTEGER),
@@ -9595,9 +9704,9 @@ impl Lowerer<'_, '_> {
         // (the VM commits `pending` then: see `RunTables::flush_cursor`).
         self.builder
             .ins()
-            .store(MemFlags::new(), index, position_at, 0);
+            .store(MemFlagsData::new(), index, position_at, 0);
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             entry,
             view,
             field(mem::offset_of!(crate::runtime::NativeCursor, pending)),
@@ -9631,23 +9740,23 @@ impl Lowerer<'_, '_> {
         let inside = self.builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
         self.builder.ins().brif(inside, probe, &[], slow, &[]);
         self.builder.switch_to_block(probe);
-        let scaled = self.builder.ins().ishl_imm(index, 5);
+        let scaled = self.builder.ins().ishl_imm_s(index, 5);
         let entry = self.builder.ins().iadd(slots, scaled);
         let value_at = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             entry,
             i32::try_from(crate::runtime::NATIVE_CURSOR_SLOT_VALUE).expect("small offset"),
         );
         let element = self
             .builder
             .ins()
-            .load(types::I8, MemFlags::new(), value_at, 0);
+            .load(types::I8, MemFlagsData::new(), value_at, 0);
         let deleted =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, element, i64::from(NATIVE_VALUE_TAG_NIL));
-        let after = self.builder.ins().iadd_imm(index, 1);
+                .icmp_imm_s(IntCC::Equal, element, i64::from(NATIVE_VALUE_TAG_NIL));
+        let after = self.builder.ins().iadd_imm_s(index, 1);
         self.builder.ins().brif(
             deleted,
             scan,
@@ -9674,11 +9783,11 @@ impl Lowerer<'_, '_> {
             let bits = self
                 .builder
                 .ins()
-                .bitcast(types::I64, MemFlags::new(), shifted);
+                .bitcast(types::I64, MemFlagsData::new(), shifted);
             let magic_bits = FLOAT_INTEGER_MAGIC.to_bits().cast_signed();
-            self.builder.ins().iadd_imm(bits, -(magic_bits + 1))
+            self.builder.ins().iadd_imm_s(bits, -(magic_bits + 1))
         } else {
-            self.builder.ins().iadd_imm(value, -1)
+            self.builder.ins().iadd_imm_s(value, -1)
         }
     }
 
@@ -9694,13 +9803,16 @@ impl Lowerer<'_, '_> {
         let decline = self.builder.create_block();
         self.builder.set_cold_block(decline);
         let index = self.checked_key_index(key, float, (length, length_float), decline);
-        let scaled = self.builder.ins().ishl_imm(index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(index, 4);
         let slot = self.builder.ins().iadd(base, scaled);
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
-        let empty = self
+        let tag = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+            .load(types::I8, MemFlagsData::new(), slot, 0);
+        let empty =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
         let held = self.builder.create_block();
         self.builder.ins().brif(empty, decline, &[], held, &[]);
         self.builder.switch_to_block(decline);
@@ -9749,11 +9861,11 @@ impl Lowerer<'_, '_> {
             let bits = self
                 .builder
                 .ins()
-                .bitcast(types::I64, MemFlags::new(), shifted);
+                .bitcast(types::I64, MemFlagsData::new(), shifted);
             let magic_bits = FLOAT_INTEGER_MAGIC.to_bits().cast_signed();
-            self.builder.ins().iadd_imm(bits, -(magic_bits + 1))
+            self.builder.ins().iadd_imm_s(bits, -(magic_bits + 1))
         } else {
-            let index = self.builder.ins().iadd_imm(key, -1);
+            let index = self.builder.ins().iadd_imm_s(key, -1);
             let in_range = self
                 .builder
                 .ins()
@@ -9793,17 +9905,20 @@ impl Lowerer<'_, '_> {
         self.builder.ins().brif(inside, first, &[], fail, &[]);
         self.builder.switch_to_block(first);
         let slot = if let Some(before) = after_slot {
-            self.builder.ins().iadd_imm(before, 16)
+            self.builder.ins().iadd_imm_s(before, 16)
         } else {
-            let scaled = self.builder.ins().ishl_imm(from, 4);
+            let scaled = self.builder.ins().ishl_imm_s(from, 4);
             self.builder.ins().iadd(base, scaled)
         };
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
-        let hole = self
+        let tag = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
-        let after = self.builder.ins().iadd_imm(from, 1);
+            .load(types::I8, MemFlagsData::new(), slot, 0);
+        let hole =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+        let after = self.builder.ins().iadd_imm_s(from, 1);
         self.builder.ins().brif(
             hole,
             scan,
@@ -9823,14 +9938,17 @@ impl Lowerer<'_, '_> {
             .icmp(IntCC::UnsignedLessThan, index, length);
         self.builder.ins().brif(inside, probe, &[], fail, &[]);
         self.builder.switch_to_block(probe);
-        let scaled = self.builder.ins().ishl_imm(index, 4);
+        let scaled = self.builder.ins().ishl_imm_s(index, 4);
         let slot = self.builder.ins().iadd(base, scaled);
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
-        let hole = self
+        let tag = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
-        let after = self.builder.ins().iadd_imm(index, 1);
+            .load(types::I8, MemFlagsData::new(), slot, 0);
+        let hole =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_NIL));
+        let after = self.builder.ins().iadd_imm_s(index, 1);
         self.builder.ins().brif(
             hole,
             scan,
@@ -9889,7 +10007,7 @@ impl Lowerer<'_, '_> {
             signature.params.push(AbiParam::new(types::I64));
             arguments.push(self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, host_context)),
             ));
@@ -9899,7 +10017,7 @@ impl Lowerer<'_, '_> {
         arguments.push(
             self.builder
                 .ins()
-                .iadd_imm(control, i64::from(offset(out_at))),
+                .iadd_imm_s(control, i64::from(offset(out_at))),
         );
         if info.effects.takes_words() {
             // The helper rewrites the words of the bindings it moves.
@@ -10004,7 +10122,7 @@ impl Lowerer<'_, '_> {
             // which only a helper that has them writes.
             let none = self.builder.ins().iconst(types::I64, 0);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 none,
                 control,
                 offset(out_at + mem::size_of::<i64>()),
@@ -10032,7 +10150,7 @@ impl Lowerer<'_, '_> {
             self.builder.ins().call(stub, &stub_arguments);
             self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, helper_status)),
             )
@@ -10048,7 +10166,7 @@ impl Lowerer<'_, '_> {
             let answered = if self.forced_guard == Some((self.member, guard.index())) {
                 self.builder.ins().iconst(types::I8, 0)
             } else {
-                self.builder.ins().icmp_imm(IntCC::Equal, status, 0)
+                self.builder.ins().icmp_imm_s(IntCC::Equal, status, 0)
             };
             let pass = self.builder.create_block();
             let fail = self.builder.create_block();
@@ -10070,19 +10188,19 @@ impl Lowerer<'_, '_> {
                 HelperType::Float => {
                     self.builder
                         .ins()
-                        .load(types::F64, MemFlags::new(), control, at)
+                        .load(types::F64, MemFlagsData::new(), control, at)
                 }
                 HelperType::Boolean => {
-                    let bits = self
-                        .builder
-                        .ins()
-                        .load(types::I64, MemFlags::new(), control, at);
+                    let bits =
+                        self.builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::new(), control, at);
                     self.builder.ins().ireduce(types::I8, bits)
                 }
                 _ => self
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), control, at),
+                    .load(types::I64, MemFlagsData::new(), control, at),
             };
             loaded.push(word);
         }
@@ -10131,7 +10249,7 @@ impl Lowerer<'_, '_> {
             // row.
             let dispatch = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, tables)),
             );
@@ -10148,7 +10266,7 @@ impl Lowerer<'_, '_> {
             let lane = self.builder.ins().bnot(lane);
             let dispatch = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, tables)),
             );
@@ -10161,7 +10279,7 @@ impl Lowerer<'_, '_> {
         if let (true, Some(result)) = (fills_in_place, result) {
             let slots = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(out_at + mem::size_of::<i64>()),
             );
@@ -10263,7 +10381,7 @@ impl Lowerer<'_, '_> {
                 types::I64
             };
             self.builder.append_block_param(merge, merged);
-            let is_root = self.builder.ins().icmp_imm(
+            let is_root = self.builder.ins().icmp_imm_s(
                 IntCC::UnsignedGreaterThanOrEqual,
                 lane,
                 ROOT_STRING_LANE_BASE.cast_signed(),
@@ -10273,13 +10391,13 @@ impl Lowerer<'_, '_> {
             self.builder.switch_to_block(inline);
             let table = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, lengths)),
             );
-            let at = self.builder.ins().ishl_imm(lane, 2);
+            let at = self.builder.ins().ishl_imm_s(lane, 2);
             let address = self.builder.ins().iadd(table, at);
-            let length = self.builder.ins().uload32(MemFlags::new(), address, 0);
+            let length = self.builder.ins().uload32(MemFlagsData::new(), address, 0);
             let length = if result == TraceType::Float {
                 self.builder.ins().fcvt_from_uint(types::F64, length)
             } else {
@@ -10329,13 +10447,13 @@ impl Lowerer<'_, '_> {
             };
             let at = args_at + position * slot_size;
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 tag,
                 control,
                 offset(at + mem::offset_of!(TraceInputSlot, tag)),
             );
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 bits,
                 control,
                 offset(at + mem::offset_of!(TraceInputSlot, bits)),
@@ -10344,8 +10462,8 @@ impl Lowerer<'_, '_> {
         let args_address = self
             .builder
             .ins()
-            .iadd_imm(control, i64::from(offset(args_at)));
-        let out = self.builder.ins().iadd_imm(
+            .iadd_imm_s(control, i64::from(offset(args_at)));
+        let out = self.builder.ins().iadd_imm_s(
             control,
             i64::from(offset(mem::offset_of!(TraceControl, host_result))),
         );
@@ -10357,7 +10475,7 @@ impl Lowerer<'_, '_> {
         self.call_host(control, args_address, out, function_word, count);
         let tag = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(
                 mem::offset_of!(TraceControl, host_result) + mem::offset_of!(TraceInputSlot, tag),
@@ -10367,7 +10485,7 @@ impl Lowerer<'_, '_> {
         let matches = if self.forced_guard == Some((self.member, guard.index())) {
             self.builder.ins().iconst(types::I8, 0)
         } else {
-            self.builder.ins().icmp_imm(IntCC::Equal, tag, wanted)
+            self.builder.ins().icmp_imm_s(IntCC::Equal, tag, wanted)
         };
         let pass = self.builder.create_block();
         let fail = self.builder.create_block();
@@ -10381,7 +10499,7 @@ impl Lowerer<'_, '_> {
         }
         let bits = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(
                 mem::offset_of!(TraceControl, host_result) + mem::offset_of!(TraceInputSlot, bits),
@@ -10393,7 +10511,7 @@ impl Lowerer<'_, '_> {
             TraceType::Float => self
                 .builder
                 .ins()
-                .bitcast(types::F64, MemFlags::new(), bits),
+                .bitcast(types::F64, MemFlagsData::new(), bits),
             TraceType::Boolean => self.builder.ins().ireduce(types::I8, bits),
             _ => bits,
         })
@@ -10412,19 +10530,19 @@ impl Lowerer<'_, '_> {
         let control = self.control.expect("entry set the control block");
         let table = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, lengths)),
         );
         let pending = self.builder.ins().uload32(
-            MemFlags::new(),
+            MemFlagsData::new(),
             table,
             offset(TRACE_PENDING_STRINGS * mem::size_of::<u32>()),
         );
-        let due = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThan, pending, RELEASE_WEIGHT);
+        let due =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThan, pending, RELEASE_WEIGHT);
         self.builder.ins().brif(due, call, &[], after, &[]);
         self.builder.set_cold_block(call);
         self.builder.switch_to_block(call);
@@ -10435,13 +10553,13 @@ impl Lowerer<'_, '_> {
             let tag = self.builder.ins().iconst(types::I64, TRACE_TAG_STRING);
             let at = args_at + position * slot_size;
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 tag,
                 control,
                 offset(at + mem::offset_of!(TraceInputSlot, tag)),
             );
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 lane,
                 control,
                 offset(at + mem::offset_of!(TraceInputSlot, bits)),
@@ -10450,8 +10568,8 @@ impl Lowerer<'_, '_> {
         let args_address = self
             .builder
             .ins()
-            .iadd_imm(control, i64::from(offset(args_at)));
-        let out = self.builder.ins().iadd_imm(
+            .iadd_imm_s(control, i64::from(offset(args_at)));
+        let out = self.builder.ins().iadd_imm_s(
             control,
             i64::from(offset(mem::offset_of!(TraceControl, host_result))),
         );
@@ -10476,7 +10594,7 @@ impl Lowerer<'_, '_> {
             TraceType::Float => self
                 .builder
                 .ins()
-                .bitcast(types::I64, MemFlags::new(), value),
+                .bitcast(types::I64, MemFlagsData::new(), value),
             TraceType::Boolean => self.builder.ins().uextend(types::I64, value),
             TraceType::Nil => self.builder.ins().iconst(types::I64, 0),
             _ => value,
@@ -10497,7 +10615,7 @@ impl Lowerer<'_, '_> {
         let control = self.control.expect("entry set the control block");
         let dispatch = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, tables)),
         );
@@ -10519,7 +10637,7 @@ impl Lowerer<'_, '_> {
         let admitted = self
             .builder
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, lane, 0);
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lane, 0);
         let pass = self.builder.create_block();
         let fail = self.builder.create_block();
         self.builder.set_cold_block(fail);
@@ -10541,7 +10659,7 @@ impl Lowerer<'_, '_> {
         self.builder.append_block_param(join, types::I64);
         let index = self.builder.ins().load(
             types::I64,
-            MemFlags::trusted().with_readonly(),
+            clif::readonly(MemFlagsData::trusted()),
             control,
             offset(mem::offset_of!(TraceControl, lane_index)),
         );
@@ -10552,32 +10670,32 @@ impl Lowerer<'_, '_> {
         let handle = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), slot, offset(8));
-        let high = self.builder.ins().ushr_imm(handle, 32);
+            .load(types::I64, MemFlagsData::new(), slot, offset(8));
+        let high = self.builder.ins().ushr_imm_s(handle, 32);
         let mixed = self.builder.ins().bxor(handle, high);
         let hashed = self
             .builder
             .ins()
-            .imul_imm(mixed, 0x9E37_79B9_7F4A_7C15_u64.cast_signed());
-        let hashed = self.builder.ins().ushr_imm(hashed, 32);
-        let place = self.builder.ins().band_imm(
+            .imul_imm_s(mixed, 0x9E37_79B9_7F4A_7C15_u64.cast_signed());
+        let hashed = self.builder.ins().ushr_imm_s(hashed, 32);
+        let place = self.builder.ins().band_imm_s(
             hashed,
             i64::try_from(super::exit::TRACE_LANE_INDEX_PLACES - 1).expect("places fit"),
         );
-        let entry = self.builder.ins().ishl_imm(place, 4);
+        let entry = self.builder.ins().ishl_imm_s(place, 4);
         let entry = self.builder.ins().iadd(index, entry);
         let identity = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), entry, offset(0));
+            .load(types::I64, MemFlagsData::new(), entry, offset(0));
         let ready = self
             .builder
             .ins()
-            .load(types::I32, MemFlags::new(), entry, offset(12));
+            .load(types::I32, MemFlagsData::new(), entry, offset(12));
         let ready = self.builder.ins().uextend(types::I64, ready);
         let wanted = self.builder.ins().load(
             types::I64,
-            MemFlags::trusted().with_readonly(),
+            clif::readonly(MemFlagsData::trusted()),
             control,
             offset(mem::offset_of!(TraceControl, lane_ready)),
         );
@@ -10589,7 +10707,7 @@ impl Lowerer<'_, '_> {
         let lane = self
             .builder
             .ins()
-            .load(types::I32, MemFlags::new(), entry, offset(8));
+            .load(types::I32, MemFlagsData::new(), entry, offset(8));
         let lane = self.builder.ins().uextend(types::I64, lane);
         self.builder.ins().jump(join, &[lane.into()]);
         self.builder.set_cold_block(fallback);
@@ -10598,7 +10716,7 @@ impl Lowerer<'_, '_> {
             self.builder.ins().call(stub, &[control, slot]);
             self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, admit_lane)),
             )
@@ -10631,12 +10749,12 @@ impl Lowerer<'_, '_> {
             let control = self.control.expect("entry set the control block");
             self.builder.ins().load(
                 types::I64,
-                MemFlags::trusted().with_readonly(),
+                clif::readonly(MemFlagsData::trusted()),
                 control,
                 offset(mem::offset_of!(TraceControl, rows)),
             )
         };
-        let bytes = self.builder.ins().imul_imm(
+        let bytes = self.builder.ins().imul_imm_s(
             lane,
             i64::try_from(self.row_stride * mem::size_of::<usize>()).expect("row fits"),
         );
@@ -10655,7 +10773,7 @@ impl Lowerer<'_, '_> {
         let control = self.control.expect("entry set the control block");
         self.builder.ins().load(
             types::I64,
-            MemFlags::trusted().with_readonly(),
+            clif::readonly(MemFlagsData::trusted()),
             control,
             offset(mem::offset_of!(TraceControl, rows)),
         )
@@ -10665,14 +10783,14 @@ impl Lowerer<'_, '_> {
     /// ([`super::exit::CLOSURE_ROW_WORDS`]).
     fn closure_row_word(&mut self, lane: Value, word: usize) -> Value {
         let rows = self.rows_base();
-        let row = self.builder.ins().imul_imm(
+        let row = self.builder.ins().imul_imm_s(
             lane,
             i64::try_from(self.row_stride * mem::size_of::<usize>()).expect("row fits"),
         );
         let row = self.builder.ins().iadd(rows, row);
         self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             row,
             offset(word * mem::size_of::<usize>()),
         )
@@ -10719,7 +10837,7 @@ impl Lowerer<'_, '_> {
                 let live = self.closure_row_word(lane, 0);
                 let known = self.closure_row_word(pinned, 0);
                 let equal = self.builder.ins().icmp(IntCC::Equal, live, known);
-                let present = self.builder.ins().icmp_imm(IntCC::NotEqual, live, 0);
+                let present = self.builder.ins().icmp_imm_s(IntCC::NotEqual, live, 0);
                 return Ok(Some(self.builder.ins().band(equal, present)));
             }
             ClosureCellUse::GetTable { index } => {
@@ -10728,31 +10846,37 @@ impl Lowerer<'_, '_> {
             ClosureCellUse::Get { index, ty } | ClosureCellUse::Set { index, ty } => (index, ty),
         };
         let slot = self.closure_row_word(lane, 1 + index);
-        let present = self.builder.ins().icmp_imm(IntCC::NotEqual, slot, 0);
+        let present = self.builder.ins().icmp_imm_s(IntCC::NotEqual, slot, 0);
         self.guard_condition(present, guard, fuel)?;
         let wanted = match ty {
             TraceType::Float => NATIVE_VALUE_TAG_NUMBER,
             TraceType::Integer => NATIVE_VALUE_TAG_INTEGER,
             _ => NATIVE_VALUE_TAG_BOOLEAN,
         };
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         let same = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(wanted));
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(wanted));
         self.guard_condition(same, guard, fuel)?;
         Ok(if let ClosureCellUse::Get { .. } = cell {
             Some(self.builder.ins().load(
                 clif_type(ty),
-                MemFlags::new(),
+                MemFlagsData::new(),
                 slot,
                 NATIVE_VALUE_PAYLOAD_OFFSET,
             ))
         } else {
             let stored = self.value(args[2]);
-            self.builder
-                .ins()
-                .store(MemFlags::new(), stored, slot, NATIVE_VALUE_PAYLOAD_OFFSET);
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                stored,
+                slot,
+                NATIVE_VALUE_PAYLOAD_OFFSET,
+            );
             None
         })
     }
@@ -10774,33 +10898,36 @@ impl Lowerer<'_, '_> {
         let named = self.closure_row_word(closure, 1 + CLOSURE_ROW_CELLS + index);
         let bank = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, bank)),
         );
-        let present = self.builder.ins().icmp_imm(IntCC::NotEqual, slot, 0);
-        let has_lane = self.builder.ins().icmp_imm(IntCC::NotEqual, named, 0);
-        let banked = self.builder.ins().icmp_imm(IntCC::NotEqual, bank, 0);
+        let present = self.builder.ins().icmp_imm_s(IntCC::NotEqual, slot, 0);
+        let has_lane = self.builder.ins().icmp_imm_s(IntCC::NotEqual, named, 0);
+        let banked = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bank, 0);
         let ready = self.builder.ins().band(present, has_lane);
         let ready = self.builder.ins().band(ready, banked);
         self.guard_condition(ready, guard, fuel)?;
-        let tag = self.builder.ins().load(types::I8, MemFlags::new(), slot, 0);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), slot, 0);
         let is_table =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_TABLE));
-        let lane = self.builder.ins().iadd_imm(named, -1);
-        let at = self.builder.ins().ishl_imm(lane, 4);
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(NATIVE_VALUE_TAG_TABLE));
+        let lane = self.builder.ins().iadd_imm_s(named, -1);
+        let at = self.builder.ins().ishl_imm_s(lane, 4);
         let entry = self.builder.ins().iadd(bank, at);
         let held = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             slot,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
         let banked_table = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             entry,
             NATIVE_VALUE_PAYLOAD_OFFSET,
         );
@@ -10839,7 +10966,7 @@ impl Lowerer<'_, '_> {
         let row = self.row_address(lane);
         let word = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             row,
             offset(field * mem::size_of::<usize>()),
         );
@@ -10850,7 +10977,7 @@ impl Lowerer<'_, '_> {
             let never = self.builder.ins().iconst(types::I8, 0);
             self.builder.ins().brif(never, pass, &[], fail, &[]);
         } else {
-            let same = self.builder.ins().icmp_imm(IntCC::Equal, word, identity);
+            let same = self.builder.ins().icmp_imm_s(IntCC::Equal, word, identity);
             self.builder.ins().brif(same, pass, &[], fail, &[]);
         }
         self.builder.switch_to_block(fail);
@@ -10905,7 +11032,7 @@ impl Lowerer<'_, '_> {
         for held in std::iter::once(field).chain(group.iter().copied()) {
             let slot = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 row,
                 offset(held as usize * mem::size_of::<usize>()),
             );
@@ -10926,7 +11053,7 @@ impl Lowerer<'_, '_> {
             let wanted = self.builder.ins().iconst(types::I64, needed as i64);
             let mask = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 row,
                 offset((self.row_stride - 1) * mem::size_of::<usize>()),
             );
@@ -10936,7 +11063,7 @@ impl Lowerer<'_, '_> {
         } else {
             let mut present: Option<Value> = None;
             for (_, slot) in &slots {
-                let nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, *slot, 0);
+                let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, *slot, 0);
                 present = Some(match present {
                     None => nonzero,
                     Some(all) => self.builder.ins().band(all, nonzero),
@@ -11114,7 +11241,7 @@ impl Lowerer<'_, '_> {
         let b_back = self.builder.ins().fcvt_from_sint(types::F64, b);
         let left_integral = self.builder.ins().fcmp(FloatCC::Equal, a_back, left);
         let right_integral = self.builder.ins().fcmp(FloatCC::Equal, b_back, right);
-        let divisor_set = self.builder.ins().icmp_imm(IntCC::NotEqual, b, 0);
+        let divisor_set = self.builder.ins().icmp_imm_s(IntCC::NotEqual, b, 0);
         let mut ok = self.builder.ins().band(left_small, right_small);
         ok = self.builder.ins().band(ok, left_integral);
         ok = self.builder.ins().band(ok, right_integral);
@@ -11133,14 +11260,14 @@ impl Lowerer<'_, '_> {
         let signs_differ = self
             .builder
             .ins()
-            .icmp_imm(IntCC::SignedLessThan, differs, 0);
-        let non_zero = self.builder.ins().icmp_imm(IntCC::NotEqual, remainder, 0);
+            .icmp_imm_s(IntCC::SignedLessThan, differs, 0);
+        let non_zero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, remainder, 0);
         let fix = self.builder.ins().band(signs_differ, non_zero);
         let shifted = self.builder.ins().iadd(remainder, b);
         let floored = self.builder.ins().select(fix, shifted, remainder);
         let magnitude = self.builder.ins().fcvt_from_sint(types::F64, floored);
         let signed_zero = self.builder.ins().fcopysign(magnitude, left);
-        let is_zero = self.builder.ins().icmp_imm(IntCC::Equal, floored, 0);
+        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, floored, 0);
         let result = self.builder.ins().select(is_zero, signed_zero, magnitude);
         self.builder.ins().jump(merge, &[BlockArg::Value(result)]);
 
@@ -11201,16 +11328,19 @@ impl Lowerer<'_, '_> {
         self.builder.switch_to_block(fast);
         let fix = if fifty_four {
             // `m` is non-zero with a sign other than `b`'s. `b` is not NaN here.
-            let m_bits = self.builder.ins().bitcast(types::I64, MemFlags::new(), m);
+            let m_bits = self
+                .builder
+                .ins()
+                .bitcast(types::I64, MemFlagsData::new(), m);
             let b_bits = self
                 .builder
                 .ins()
-                .bitcast(types::I64, MemFlags::new(), right);
+                .bitcast(types::I64, MemFlagsData::new(), right);
             let differ = self.builder.ins().bxor(m_bits, b_bits);
             let signs_differ = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::SignedLessThan, differ, 0);
+                .icmp_imm_s(IntCC::SignedLessThan, differ, 0);
             let m_nonzero = self.builder.ins().fcmp(FloatCC::NotEqual, m, zero);
             self.builder.ins().band(signs_differ, m_nonzero)
         } else {
@@ -11251,7 +11381,7 @@ impl Lowerer<'_, '_> {
                 // `a >> b` is `a << -b`, and negating the most negative
                 // distance saturates, as the interpreter does.
                 let negated = self.builder.ins().ineg(right);
-                let most_negative = self.builder.ins().icmp_imm(IntCC::Equal, right, i64::MIN);
+                let most_negative = self.builder.ins().icmp_imm_s(IntCC::Equal, right, i64::MIN);
                 let largest = self.builder.ins().iconst(types::I64, i64::MAX);
                 let distance = self.builder.ins().select(most_negative, largest, negated);
                 self.integer_shift(left, distance)
@@ -11296,15 +11426,15 @@ impl Lowerer<'_, '_> {
             ArithmeticOp::Divide | ArithmeticOp::Modulo => {
                 let one = builder.ins().iconst(types::I64, 1);
                 let failed = builder.ins().iconst(types::I64, i64::MIN);
-                let is_zero = builder.ins().icmp_imm(IntCC::Equal, right, 0);
+                let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, right, 0);
                 if signed {
                     // A divisor of 0 or -1 is 0 or 1 after adding one,
                     // unsigned.
-                    let shifted = builder.ins().iadd_imm(right, 1);
+                    let shifted = builder.ins().iadd_imm_s(right, 1);
                     let special =
                         builder
                             .ins()
-                            .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, 1);
+                            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, shifted, 1);
                     let divisor = builder.ins().select(special, one, right);
                     if op == ArithmeticOp::Modulo {
                         // Both replaced divisors leave a zero remainder.
@@ -11312,7 +11442,7 @@ impl Lowerer<'_, '_> {
                         builder.ins().select(is_zero, failed, remainder)
                     } else {
                         let quotient = builder.ins().sdiv(left, divisor);
-                        let is_minus_one = builder.ins().icmp_imm(IntCC::Equal, right, -1);
+                        let is_minus_one = builder.ins().icmp_imm_s(IntCC::Equal, right, -1);
                         let negated = builder.ins().ineg(left);
                         let quotient = builder.ins().select(is_minus_one, negated, quotient);
                         builder.ins().select(is_zero, failed, quotient)
@@ -11487,24 +11617,24 @@ impl Lowerer<'_, '_> {
         let power_of_two = divisor & (divisor - 1) == 0;
         if op == ArithmeticOp::Modulo {
             if power_of_two {
-                return builder.ins().band_imm(left, divisor - 1);
+                return builder.ins().band_imm_s(left, divisor - 1);
             }
-            let remainder = builder.ins().srem_imm(left, divisor);
+            let remainder = builder.ins().srem_imm_s(left, divisor);
             // A negative remainder is lifted into [0, divisor).
-            let sign = builder.ins().sshr_imm(remainder, 63);
-            let addend = builder.ins().band_imm(sign, divisor);
+            let sign = builder.ins().sshr_imm_s(remainder, 63);
+            let addend = builder.ins().band_imm_s(sign, divisor);
             return builder.ins().iadd(remainder, addend);
         }
         if power_of_two {
             return builder
                 .ins()
-                .sshr_imm(left, i64::from(divisor.trailing_zeros()));
+                .sshr_imm_s(left, i64::from(divisor.trailing_zeros()));
         }
-        let quotient = builder.ins().sdiv_imm(left, divisor);
-        let remainder = builder.ins().srem_imm(left, divisor);
+        let quotient = builder.ins().sdiv_imm_s(left, divisor);
+        let remainder = builder.ins().srem_imm_s(left, divisor);
         // The truncated quotient is one too high exactly when the remainder
         // is negative.
-        let sign = builder.ins().sshr_imm(remainder, 63);
+        let sign = builder.ins().sshr_imm_s(remainder, 63);
         builder.ins().iadd(quotient, sign)
     }
 
@@ -11517,19 +11647,19 @@ impl Lowerer<'_, '_> {
         }
         let builder = &mut *self.builder;
         // `right` is 0 or -1 exactly when `right + 1` is 0 or 1, unsigned.
-        let shifted = builder.ins().iadd_imm(right, 1);
+        let shifted = builder.ins().iadd_imm_s(right, 1);
         let special = builder
             .ins()
-            .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, 1);
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, shifted, 1);
         let one = builder.ins().iconst(types::I64, 1);
         let zero = builder.ins().iconst(types::I64, 0);
         let divisor = builder.ins().select(special, one, right);
         let remainder = builder.ins().srem(left, divisor);
         // Round toward negative infinity: the truncated remainder has the
         // wrong sign when it is non-zero and differs in sign from the divisor.
-        let nonzero = builder.ins().icmp_imm(IntCC::NotEqual, remainder, 0);
+        let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, remainder, 0);
         let signs = builder.ins().bxor(remainder, divisor);
-        let differ = builder.ins().icmp_imm(IntCC::SignedLessThan, signs, 0);
+        let differ = builder.ins().icmp_imm_s(IntCC::SignedLessThan, signs, 0);
         let adjust = builder.ins().band(nonzero, differ);
         if op == ArithmeticOp::Modulo {
             // For a replaced divisor the remainder is 0, so this is 0.
@@ -11539,8 +11669,8 @@ impl Lowerer<'_, '_> {
             let quotient = builder.ins().sdiv(left, divisor);
             let wide = builder.ins().uextend(types::I64, adjust);
             let floored = builder.ins().isub(quotient, wide);
-            let is_zero = builder.ins().icmp_imm(IntCC::Equal, right, 0);
-            let is_minus_one = builder.ins().icmp_imm(IntCC::Equal, right, -1);
+            let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, right, 0);
+            let is_minus_one = builder.ins().icmp_imm_s(IntCC::Equal, right, -1);
             let negated = builder.ins().ineg(left);
             let by_zero = builder.ins().select(is_zero, zero, floored);
             builder.ins().select(is_minus_one, negated, by_zero)
@@ -11551,17 +11681,17 @@ impl Lowerer<'_, '_> {
     /// negative one, zero when the distance is 64 places or more.
     fn integer_shift(&mut self, value: Value, distance: Value) -> Value {
         let builder = &mut *self.builder;
-        let negative = builder.ins().icmp_imm(IntCC::SignedLessThan, distance, 0);
+        let negative = builder.ins().icmp_imm_s(IntCC::SignedLessThan, distance, 0);
         let negated = builder.ins().ineg(distance);
         let amount = builder.ins().select(negative, negated, distance);
         let left = builder.ins().ishl(value, amount);
         let right = builder.ins().ushr(value, amount);
         let shifted = builder.ins().select(negative, right, left);
         // In range when -63 <= distance <= 63.
-        let offset = builder.ins().iadd_imm(distance, 63);
+        let offset = builder.ins().iadd_imm_s(distance, 63);
         let in_range = builder
             .ins()
-            .icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, 126);
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, offset, 126);
         let zero = builder.ins().iconst(types::I64, 0);
         builder.ins().select(in_range, shifted, zero)
     }
@@ -11576,14 +11706,14 @@ impl Lowerer<'_, '_> {
         let control = self.control.expect("entry set the control block");
         let code = self.exit_code(index);
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             fuel,
             control,
             offset(mem::offset_of!(TraceControl, fuel)),
         );
         if let Some(budget) = self.budget {
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 budget,
                 control,
                 offset(mem::offset_of!(TraceControl, budget)),
@@ -11602,13 +11732,13 @@ impl Lowerer<'_, '_> {
             let left = self.depth_left.expect("entry set the depth left");
             let cap = self.builder.ins().load(
                 types::I64,
-                MemFlags::new(),
+                MemFlagsData::new(),
                 control,
                 offset(mem::offset_of!(TraceControl, depth_cap)),
             );
             let depth = self.builder.ins().isub(cap, left);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 depth,
                 control,
                 offset(mem::offset_of!(TraceControl, depth)),
@@ -11715,22 +11845,22 @@ impl Lowerer<'_, '_> {
         // (or a stack slot) for the exits that jump here.
         let inputs = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, inputs)),
         );
         let cells = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, cells)),
         );
-        let shifted = self.builder.ins().ishl_imm(code, 3);
+        let shifted = self.builder.ins().ishl_imm_s(code, 3);
         let cell_at = self.builder.ins().iadd(cells, shifted);
         let cell = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), cell_at, 0);
+            .load(types::I64, MemFlagsData::new(), cell_at, 0);
         let plain = self.builder.create_block();
         let calling = self.builder.create_block();
         let link = self.builder.create_block();
@@ -11743,9 +11873,13 @@ impl Lowerer<'_, '_> {
 
         self.builder.switch_to_block(calling);
         for (index, value) in [control, exit_area].into_iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(value, saved, i32::try_from(index * 8).unwrap_or(0));
+            clif::stack_store(
+                self.builder,
+                types::I64,
+                value,
+                saved,
+                i32::try_from(index * 8).unwrap_or(0),
+            );
         }
         for field in [
             mem::offset_of!(TraceControl, native_calls),
@@ -11755,11 +11889,11 @@ impl Lowerer<'_, '_> {
             let count = self
                 .builder
                 .ins()
-                .load(types::I64, MemFlags::new(), control, at);
-            let count = self.builder.ins().iadd_imm(count, 1);
+                .load(types::I64, MemFlagsData::new(), control, at);
+            let count = self.builder.ins().iadd_imm_s(count, 1);
             self.builder
                 .ins()
-                .store(MemFlags::new(), count, control, at);
+                .store(MemFlagsData::new(), count, control, at);
         }
         let mut signature = Signature::new(self.builder.func.signature.call_conv);
         for _ in 0..3 {
@@ -11771,7 +11905,10 @@ impl Lowerer<'_, '_> {
         let call_inst = self.builder.ins().call_indirect(signature, cell, &args);
         let result = self.builder.inst_results(call_inst)[0];
         let not_link = self.builder.create_block();
-        let is_link = self.builder.ins().icmp_imm(IntCC::Equal, result, LINK_CODE);
+        let is_link = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, result, LINK_CODE);
         self.builder.ins().brif(is_link, link, &[], not_link, &[]);
 
         self.builder.switch_to_block(not_link);
@@ -11779,7 +11916,7 @@ impl Lowerer<'_, '_> {
         let is_declined = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, result, DECLINE_CODE);
+            .icmp_imm_s(IntCC::Equal, result, DECLINE_CODE);
         let declined = self.builder.create_block();
         self.builder.set_cold_block(declined);
         self.builder
@@ -11790,7 +11927,7 @@ impl Lowerer<'_, '_> {
         self.builder.switch_to_block(declined);
         let one = self.builder.ins().iconst(types::I64, 1);
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             one,
             control,
             offset(mem::offset_of!(TraceControl, followed)),
@@ -11808,17 +11945,17 @@ impl Lowerer<'_, '_> {
             .builder
             .ins()
             .iconst(types::I64, trace_call_sides as *const () as usize as i64);
-        let control_back = self.builder.ins().stack_load(types::I64, saved, 0);
-        let area_back = self.builder.ins().stack_load(types::I64, saved, 8);
+        let control_back = clif::stack_load(self.builder, types::I64, types::I64, saved, 0);
+        let area_back = clif::stack_load(self.builder, types::I64, types::I64, saved, 8);
         let inputs_back = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control_back,
             offset(mem::offset_of!(TraceControl, inputs)),
         );
         let tree = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control_back,
             offset(mem::offset_of!(TraceControl, tree)),
         );
@@ -11829,12 +11966,12 @@ impl Lowerer<'_, '_> {
         let linked_again = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, followed, LINK_CODE);
+            .icmp_imm_s(IntCC::Equal, followed, LINK_CODE);
         self.builder.ins().brif(linked_again, link, &[], done, &[]);
         self.builder.switch_to_block(done);
         let one = self.builder.ins().iconst(types::I64, 1);
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             one,
             control_back,
             offset(mem::offset_of!(TraceControl, followed)),
@@ -11848,11 +11985,11 @@ impl Lowerer<'_, '_> {
         // that links does. The side left the fuel in the control block, where
         // the entry reads it.
         self.builder.switch_to_block(link);
-        let control = self.builder.ins().stack_load(types::I64, saved, 0);
-        let exit_area = self.builder.ins().stack_load(types::I64, saved, 8);
+        let control = clif::stack_load(self.builder, types::I64, types::I64, saved, 0);
+        let exit_area = clif::stack_load(self.builder, types::I64, types::I64, saved, 8);
         let inputs = self.builder.ins().load(
             types::I64,
-            MemFlags::new(),
+            MemFlagsData::new(),
             control,
             offset(mem::offset_of!(TraceControl, inputs)),
         );
@@ -11869,7 +12006,7 @@ impl Lowerer<'_, '_> {
             let slot = offset(position * slot_size);
             let tag_value = self.builder.ins().iconst(types::I64, tag);
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 tag_value,
                 inputs,
                 slot + offset(mem::offset_of!(TraceInputSlot, tag)),
@@ -11880,10 +12017,10 @@ impl Lowerer<'_, '_> {
                 _ => self
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), exit_area, at),
+                    .load(types::I64, MemFlagsData::new(), exit_area, at),
             };
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 bits,
                 inputs,
                 slot + offset(mem::offset_of!(TraceInputSlot, bits)),
@@ -11891,7 +12028,7 @@ impl Lowerer<'_, '_> {
         }
         let one = self.builder.ins().iconst(types::I64, 1);
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             one,
             control,
             offset(mem::offset_of!(TraceControl, linked)),
@@ -12000,14 +12137,14 @@ impl Lowerer<'_, '_> {
             }
             let control = self.control.expect("entry set the control block");
             self.builder.ins().store(
-                MemFlags::new(),
+                MemFlagsData::new(),
                 params[1],
                 control,
                 offset(mem::offset_of!(TraceControl, fuel)),
             );
             if self.budget.is_some() {
                 self.builder.ins().store(
-                    MemFlags::new(),
+                    MemFlagsData::new(),
                     params[2],
                     control,
                     offset(mem::offset_of!(TraceControl, budget)),
@@ -12089,7 +12226,7 @@ impl Lowerer<'_, '_> {
             TraceType::Nil | TraceType::Any => return,
         };
         self.builder.ins().store(
-            MemFlags::new(),
+            MemFlagsData::new(),
             bits,
             exit_area,
             offset(slot.slot as usize * mem::size_of::<i64>()),

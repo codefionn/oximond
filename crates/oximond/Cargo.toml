@@ -14,7 +14,8 @@ build = "build.rs"
 # tools and tests can reach loader seams, counters, and values.
 
 [dependencies]
-bincode.workspace = true
+bincode = { workspace = true, optional = true }
+bincode-1 = { workspace = true, optional = true }
 chrono.workspace = true
 hashbrown.workspace = true
 memchr.workspace = true
@@ -22,10 +23,14 @@ rustc-hash.workspace = true
 serde.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cranelift-codegen.workspace = true
-cranelift-frontend.workspace = true
-cranelift-jit.workspace = true
-cranelift-module.workspace = true
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-codegen-0130 = { workspace = true, optional = true }
+cranelift-frontend-0130 = { workspace = true, optional = true }
+cranelift-jit-0130 = { workspace = true, optional = true }
+cranelift-module-0130 = { workspace = true, optional = true }
 
 # The opt-in second native backend (`OXIMOND_JIT_BACKEND=mir`). Its machine
 # code emitter is x86-64 only, and it maps its code region with Linux's mmap.
@@ -37,6 +42,29 @@ oximond-mir.workspace = true
 cc.workspace = true
 
 [features]
+# Each pair below picks one release of a dependency whose newer major changed
+# its API. The default takes the newer one. Build with --no-default-features
+# and the older feature to share an older release with the rest of a
+# dependency tree. One of each pair must be on; with both, the newer wins.
+default = ["bincode-2", "cranelift-0.138"]
+# The trace profile and compile dump encoding. Both releases write the same
+# bytes (see jit_ir::codec).
+bincode-2 = ["dep:bincode"]
+bincode-1 = ["dep:bincode-1"]
+# The trace compiler's code generator; see jit/trace/clif.rs. Neither is used
+# on wasm32.
+"cranelift-0.138" = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+]
+"cranelift-0.130" = [
+    "dep:cranelift-codegen-0130",
+    "dep:cranelift-frontend-0130",
+    "dep:cranelift-jit-0130",
+    "dep:cranelift-module-0130",
+]
 # Process-wide operation counters for performance measurements; see
 # runtime/op_stats.rs.
 op-stats = []

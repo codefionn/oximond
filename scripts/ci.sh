@@ -6,7 +6,8 @@
 #   scripts/ci.sh [TARGET...]
 #
 #   fmt           cargo fmt over the workspace
-#   clippy        cargo clippy over every workspace target
+#   clippy        cargo clippy over every workspace target, and over the
+#                 oximond crate with its older dependency releases
 #   ledger        validate the conformance sources and ledger manifests
 #   test          cargo test over the workspace, built with the `ci` profile
 #                 (optimized, debug assertions on; see Cargo.toml)
@@ -75,6 +76,10 @@ target_fmt() {
 target_clippy() {
     # Compiles build scripts, so a C toolchain must be installed.
     heavy cargo clippy --locked --workspace --all-targets
+    # The older releases the oximond crate still builds against (see the
+    # feature pairs in crates/oximond/Cargo.toml).
+    heavy cargo clippy --locked -p oximond --all-targets --no-default-features \
+        --features cranelift-0.130,bincode-1
 }
 
 target_ledger() {

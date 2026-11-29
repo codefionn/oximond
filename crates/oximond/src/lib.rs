@@ -14,6 +14,44 @@
 //! # Ok::<(), oximond::Error>(())
 //! ```
 
+// Each dependency whose newer major changed its API comes in two releases,
+// picked by a feature pair (see Cargo.toml). The older one is renamed in the
+// manifest; these aliases give it the newer one's crate name, so the code
+// names one crate either way.
+#[cfg(not(any(feature = "bincode-2", feature = "bincode-1")))]
+compile_error!("enable the `bincode-2` (default) or the `bincode-1` feature");
+#[cfg(all(feature = "bincode-1", not(feature = "bincode-2")))]
+extern crate bincode_1 as bincode;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(feature = "cranelift-0.138", feature = "cranelift-0.130"))
+))]
+compile_error!("enable the `cranelift-0.138` (default) or the `cranelift-0.130` feature");
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "cranelift-0.130",
+    not(feature = "cranelift-0.138")
+))]
+extern crate cranelift_codegen_0130 as cranelift_codegen;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "cranelift-0.130",
+    not(feature = "cranelift-0.138")
+))]
+extern crate cranelift_frontend_0130 as cranelift_frontend;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "cranelift-0.130",
+    not(feature = "cranelift-0.138")
+))]
+extern crate cranelift_jit_0130 as cranelift_jit;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "cranelift-0.130",
+    not(feature = "cranelift-0.138")
+))]
+extern crate cranelift_module_0130 as cranelift_module;
+
 pub mod alloc;
 pub mod bytecode;
 pub mod compat;

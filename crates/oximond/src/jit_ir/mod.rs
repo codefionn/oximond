@@ -17,6 +17,7 @@ pub use scalar_table::{
     ScalarNumberOperation, ScalarTableOutput, ScalarTablePlan, validate_scalar_table_plan,
 };
 
+pub(crate) mod codec;
 mod digests;
 mod encoder;
 mod inline_branches;

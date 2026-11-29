@@ -27,6 +27,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod census;
+#[cfg(not(target_arch = "wasm32"))]
+mod clif;
 mod compile;
 #[cfg(not(target_arch = "wasm32"))]
 mod emit;

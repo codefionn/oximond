@@ -20,20 +20,31 @@ version = "0.1.0"
 # (adding at most a feature), so versions and default features are decided in
 # one place. `tests/wasm-smoke` is its own workspace and repeats its one.
 [workspace.dependencies]
-bincode = "1.3"
+bincode = { version = "2.0.1", default-features = false, features = ["serde", "std"] }
+# bincode 3.0.0 is a placeholder release whose library is a compile_error!.
+bincode-1 = { package = "bincode", version = "1.3" }
 cc = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-cranelift-codegen = "=0.130.2"
-cranelift-frontend = "=0.130.2"
-cranelift-jit = "=0.130.2"
-cranelift-module = "=0.130.2"
+cranelift-codegen = "=0.138.0"
+cranelift-frontend = "=0.138.0"
+cranelift-jit = "=0.138.0"
+cranelift-module = "=0.138.0"
+# The Cranelift release before the MemFlags rework. The oximond crate builds
+# against it with `--no-default-features --features cranelift-0.130`, for
+# embedders whose tree already pins it (wasmtime 43).
+cranelift-codegen-0130 = { package = "cranelift-codegen", version = "=0.130.2" }
+cranelift-frontend-0130 = { package = "cranelift-frontend", version = "=0.130.2" }
+cranelift-jit-0130 = { package = "cranelift-jit", version = "=0.130.2" }
+cranelift-module-0130 = { package = "cranelift-module", version = "=0.130.2" }
 hashbrown = { version = "0.17.1", default-features = false }
 memchr = "2.7.6"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 rustc-hash = "2"
 rustyline = { version = "19", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-signal-hook = { version = "0.3.18", default-features = false }
+# 0.4 changed only the pipe module; the flag API the CLI uses is the same in
+# both, so either release satisfies the requirement.
+signal-hook = { version = ">=0.3.18, <0.5", default-features = false }
 
 # This workspace's own crates. `cargo publish` rewrites the path edge to the
 # version requirement, so the version is spelled out here and must move with

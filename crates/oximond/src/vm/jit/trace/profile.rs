@@ -4,15 +4,14 @@ use super::policy::{FUNCTION_ENTRY_PC, SiteState};
 use super::recorder::HookPoint;
 use super::{TracePolicy, TraceStatistics};
 use crate::bytecode::Chunk;
-use crate::jit_ir::ChunkDigest;
 use crate::jit_ir::trace::{
     HostFunction, NativeBinary, NativeUnary, TraceIr, TraceOp, TraceScalar, pinned_builtin_kind,
     pinned_native_identity, pinned_native_index,
 };
+use crate::jit_ir::{ChunkDigest, codec};
 use crate::runtime::{ClosureHandle, NativeFunctionHandle, Runtime, Value};
 use crate::vm::Vm;
 use crate::vm::stack::FrameRef;
-use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -658,10 +657,7 @@ impl Vm {
             compatibility: format!("{:?}", self.compatibility),
             traces: self.jit.trace.export_profile(&self.runtime),
         };
-        let encoded = bincode::DefaultOptions::new()
-            .with_limit(MAX_BYTES)
-            .serialize(&file)
-            .map_err(invalid)?;
+        let encoded = codec::encode_varint::<_, { MAX_BYTES as usize }>(&file)?;
         let mut bytes = MAGIC.to_vec();
         bytes.extend(encoded);
         Ok(bytes)
@@ -692,11 +688,7 @@ impl Vm {
             }
             return Err(invalid("invalid trace profile header or size"));
         }
-        let file: File = bincode::DefaultOptions::new()
-            .with_limit(MAX_BYTES)
-            .reject_trailing_bytes()
-            .deserialize(&bytes[MAGIC.len()..])
-            .map_err(invalid)?;
+        let file: File = codec::decode_varint::<_, { MAX_BYTES as usize }>(&bytes[MAGIC.len()..])?;
         if file.compatibility != format!("{:?}", self.compatibility)
             || file.traces.len() > MAX_TRACES
         {

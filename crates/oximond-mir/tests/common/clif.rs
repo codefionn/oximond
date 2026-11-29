@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, InstBuilder, MemFlags, Signature, UserFuncName, Value,
+    AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Signature, UserFuncName, Value,
     condcodes::{FloatCC, IntCC},
     types,
 };
@@ -55,6 +55,14 @@ fn float_cc(cc: Cc) -> FloatCC {
 
 /// The convention of `extern "C"` on this host, which the entry and the
 /// called functions use.
+/// What `FunctionBuilder::finalize` needs to know of the host target, read
+/// once from a module for it.
+fn frontend_config() -> cranelift_codegen::isa::TargetFrontendConfig {
+    static CONFIG: std::sync::OnceLock<cranelift_codegen::isa::TargetFrontendConfig> =
+        std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| JITModule::new(jit_builder()).target_config())
+}
+
 pub fn host_call_conv() -> cranelift_codegen::isa::CallConv {
     if cfg!(windows) {
         cranelift_codegen::isa::CallConv::WindowsFastcall
@@ -145,24 +153,29 @@ pub fn translate(
                         let off = if i.scale == 1 {
                             idx
                         } else {
-                            b.ins().imul_imm(idx, i64::from(i.scale))
+                            b.ins().imul_imm_s(idx, i64::from(i.scale))
                         };
                         b.ins().iadd(base, off)
                     };
                     if i.op == Op::Load {
-                        let v =
-                            b.ins()
-                                .load(clif_ty(i.ty), MemFlags::trusted(), addr, i.imm as i32);
+                        let v = b.ins().load(
+                            clif_ty(i.ty),
+                            MemFlagsData::trusted(),
+                            addr,
+                            i.imm as i32,
+                        );
                         vals[i.dst as usize] = Some(v);
                     } else if i.op == Op::AddMem {
-                        let old = b
-                            .ins()
-                            .load(types::I64, MemFlags::trusted(), addr, i.imm as i32);
+                        let old =
+                            b.ins()
+                                .load(types::I64, MemFlagsData::trusted(), addr, i.imm as i32);
                         let v = b.ins().iadd(old, g(&vals, i.c));
-                        b.ins().store(MemFlags::trusted(), v, addr, i.imm as i32);
+                        b.ins()
+                            .store(MemFlagsData::trusted(), v, addr, i.imm as i32);
                     } else {
                         let v = g(&vals, i.c);
-                        b.ins().store(MemFlags::trusted(), v, addr, i.imm as i32);
+                        b.ins()
+                            .store(MemFlagsData::trusted(), v, addr, i.imm as i32);
                     }
                 }
                 Op::Add
@@ -242,7 +255,7 @@ pub fn translate(
                     } else {
                         types::F64
                     };
-                    vals[i.dst as usize] = Some(b.ins().bitcast(ty, MemFlags::new(), x));
+                    vals[i.dst as usize] = Some(b.ins().bitcast(ty, MemFlagsData::new(), x));
                 }
                 Op::Load8 | Op::Load32 | Op::Store8 => {
                     let base = g(&vals, i.a);
@@ -253,21 +266,22 @@ pub fn translate(
                         let off = if i.scale == 1 {
                             idx
                         } else {
-                            b.ins().imul_imm(idx, i64::from(i.scale))
+                            b.ins().imul_imm_s(idx, i64::from(i.scale))
                         };
                         b.ins().iadd(base, off)
                     };
                     if i.op == Op::Load32 {
-                        let v = b.ins().uload32(MemFlags::trusted(), addr, i.imm as i32);
+                        let v = b.ins().uload32(MemFlagsData::trusted(), addr, i.imm as i32);
                         vals[i.dst as usize] = Some(v);
                     } else if i.op == Op::Load8 {
-                        let v = b
-                            .ins()
-                            .uload8(types::I64, MemFlags::trusted(), addr, i.imm as i32);
+                        let v =
+                            b.ins()
+                                .uload8(types::I64, MemFlagsData::trusted(), addr, i.imm as i32);
                         vals[i.dst as usize] = Some(v);
                     } else {
                         let v = g(&vals, i.c);
-                        b.ins().istore8(MemFlags::trusted(), v, addr, i.imm as i32);
+                        b.ins()
+                            .istore8(MemFlagsData::trusted(), v, addr, i.imm as i32);
                     }
                 }
                 Op::I2F => {
@@ -381,7 +395,7 @@ pub fn translate(
                     let sig = b.import_signature(sig);
                     let callee = if i.scale == 1 {
                         b.ins()
-                            .load(types::I64, MemFlags::trusted(), control, i.imm as i32)
+                            .load(types::I64, MemFlagsData::trusted(), control, i.imm as i32)
                     } else {
                         b.ins().iconst(types::I64, i.imm)
                     };
@@ -389,7 +403,7 @@ pub fn translate(
                     if i.e != NONE {
                         let result = b.inst_results(call)[0];
                         b.ins()
-                            .store(MemFlags::trusted(), result, control, i.e as i32);
+                            .store(MemFlagsData::trusted(), result, control, i.e as i32);
                     }
                     b.ins().jump(cont, &[]);
                     b.switch_to_block(cont);
@@ -429,10 +443,12 @@ pub fn translate(
                 }
                 Op::CellStore => {
                     let v = g(&vals, i.c);
-                    b.ins().stack_store(v, cells[i.imm as usize], 0);
+                    b.ins().stack_store(types::I64, v, cells[i.imm as usize], 0);
                 }
                 Op::CellLoad => {
-                    let v = b.ins().stack_load(clif_ty(i.ty), cells[i.imm as usize], 0);
+                    let v = b
+                        .ins()
+                        .stack_load(types::I64, clif_ty(i.ty), cells[i.imm as usize], 0);
                     vals[i.dst as usize] = Some(v);
                 }
                 Op::ExitArea => vals[i.dst as usize] = Some(area),
@@ -450,7 +466,7 @@ pub fn translate(
                     let sig = b.import_signature(sig);
                     let callee = if i.op == Op::CallCtl {
                         b.ins()
-                            .load(types::I64, MemFlags::trusted(), control, i.imm as i32)
+                            .load(types::I64, MemFlagsData::trusted(), control, i.imm as i32)
                     } else {
                         b.ins().iconst(types::I64, i.imm)
                     };
@@ -463,7 +479,7 @@ pub fn translate(
         }
     }
     b.seal_all_blocks();
-    b.finalize();
+    b.finalize(frontend_config());
 }
 
 fn emit_exit(
@@ -476,7 +492,7 @@ fn emit_exit(
     for s in f.snap_of(snap) {
         let v = vals[s.val as usize].unwrap();
         b.ins()
-            .store(MemFlags::trusted(), v, area, 8 * s.slot as i32);
+            .store(MemFlagsData::trusted(), v, area, 8 * s.slot as i32);
     }
     let code = b.ins().iconst(types::I64, -1 - i64::from(snap));
     b.ins().return_(&[code]);

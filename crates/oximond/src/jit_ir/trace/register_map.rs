@@ -572,6 +572,7 @@ impl<'a> IntoIterator for &'a RegisterMap {
 #[cfg(test)]
 mod tests {
     use super::{RUN, RegisterMap};
+    use crate::jit_ir::codec;
     use crate::jit_ir::trace::{RegisterEntry, TraceScalar, ValueId};
     use std::sync::Arc;
 
@@ -603,9 +604,9 @@ mod tests {
                 .collect();
             assert_eq!(runs, list);
             assert_eq!(format!("{map:?}"), format!("{list:?}"));
-            let bytes = bincode::serialize(&map).unwrap();
-            assert_eq!(bytes, bincode::serialize(&list).unwrap());
-            let back: RegisterMap = bincode::deserialize(&bytes).unwrap();
+            let bytes = codec::encode_fixed(&map).unwrap();
+            assert_eq!(bytes, codec::encode_fixed(&list).unwrap());
+            let back: RegisterMap = codec::decode_fixed(&bytes).unwrap();
             assert_eq!(back, map);
         }
     }

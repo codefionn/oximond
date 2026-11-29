@@ -14,7 +14,7 @@ scripts/ci.sh test wasm    # the workspace tests and the wasm smoke test
 | target | what it runs |
 | --- | --- |
 | `fmt` | `cargo fmt` over the workspace |
-| `clippy` | `cargo clippy` over every workspace target |
+| `clippy` | `cargo clippy` over every workspace target, then over `oximond` with `--no-default-features --features cranelift-0.130,bincode-1` |
 | `ledger` | validates `tests/conformance` sources and ledger manifests |
 | `test` | `cargo test` over the workspace, built with the `ci` profile |
 | `wasm` | wasm32 build of the library and `tests/wasm-smoke` under node |
