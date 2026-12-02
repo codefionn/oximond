@@ -20,7 +20,13 @@ fn run(execution: &str, sync: bool) -> (String, String) {
         .env("OXIMOND_JIT_INJECT_COMPILE_PANICS", "0")
         .env("OXIMOND_JIT_TRACE", "1")
         .env("OXIMOND_JIT_STATS", "1")
-        .env_remove("OXIMOND_JIT_SYNC");
+        .env_remove("OXIMOND_JIT_SYNC")
+        // With backtraces on (CI sets RUST_BACKTRACE=1), the default panic
+        // hook symbolizes one on the worker before the compile reports its
+        // panic. That takes longer than the rest of the program, so the
+        // process exited before the worker reported the panic or compiled
+        // the second loop.
+        .env("RUST_BACKTRACE", "0");
     if sync {
         command.env("OXIMOND_JIT_SYNC", "1");
     }
