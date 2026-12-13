@@ -1,110 +1,62 @@
 # Lua library integration tests
 
-This harness runs Teal 0.24.8, LPeg 1.1.0, and LuaSocket 3.1.0 under all six
-Oximond compatibility profiles with interpreter and tracing execution. It also
-compares the built-in Rust `cjson`, `cjson.safe`, `struct`, and `cmsgpack` modules
-against Redis 7.4.2's C implementations.
+This harness tests real third-party Lua libraries—**Teal 0.24.8**, **LPeg 1.1.0**, and **LuaSocket 3.1.0**—across all six Oximond compatibility profiles in both interpreter and tracing modes. It also differentially tests Oximond's built-in Rust `cjson`, `cjson.safe`, `struct`, and `cmsgpack` modules against Redis 7.4.2's C implementations.
 
-`sources.json` pins every downloaded archive by SHA-256. It includes stock Lua
-5.1.5, 5.2.4, 5.3.6, 5.4.9, 5.5.1, an exact LuaJIT 2.1 commit, and Teal's
-compat53 0.14.4 dependency. The harness builds these reference runtimes itself.
-System Lua modules and LuaRocks search paths do not participate.
+All downloaded archives are pinned by SHA-256 in `sources.json`, including stock Lua 5.1.5, 5.2.4, 5.3.6, 5.4.9, 5.5.1, a pinned LuaJIT 2.1 commit, and Teal's `compat53` 0.14.4 dependency. The harness builds its own reference runtimes—system Lua libraries and LuaRocks paths are excluded.
+
+## Prerequisites
+
+- Linux with Python 3.12+, a C compiler (selectable via `CC`), GNU `make`, `nm`, `ldd`, `readline` and `ncurses` development headers (for building stock Lua), and the repository's Rust toolchain.
+- HTTPS access to `lua.org`, GitHub (`codeload.github.com`), and PUC-Rio when downloading archives.
 
 ## Build and run
 
-The Linux dependencies are Python 3.12 or newer, a C compiler, GNU make,
-`nm`, `ldd`, readline and ncurses development libraries for stock Lua's Linux build,
-and the repository's Rust toolchain. Downloads need HTTPS access to lua.org,
-GitHub's codeload host, and PUC-Rio. `CC` selects the C compiler.
-
 ```sh
+# 1. Download and extract pinned sources into target/lua-libraries/source
 python3 integrations/lua-libraries/libraries.py prepare
+
+# 2. Check gate capacity and build reference runtimes + native modules
 scripts/heavy.sh --status
 scripts/heavy.sh python3 integrations/lua-libraries/libraries.py build --jobs 2
+
+# 3. Build the release Oximond CLI
 CARGO_BUILD_JOBS=2 scripts/heavy.sh cargo build --release -p oximond-cli
+
+# 4. Run the full 144-row matrix (6 profiles x 2 execution modes x all cases)
 scripts/heavy.sh python3 integrations/lua-libraries/libraries.py run
 ```
 
-`prepare` replaces only the generated source directories inside
-`target/lua-libraries/source`. `build` restores those pinned sources first.
-`run` verifies the archives and each extracted source file before testing.
-It records every compile command, compiler diagnostic, undefined native symbol,
-and module linkage in `target/lua-libraries/build-report.json`.
-
-The full run contains 144 rows. Every case runs for `lua51`, `lua52`, `lua53`,
-`lua54`, `lua55`, and `luajit21` with both execution modes. A failed reference,
-assertion, missing completion marker, signal, or deadline makes the row fail.
-There are no expected failures or skipped profiles. Each child process has a
-2 GiB address-space limit and a 300-second deadline. Change those with
-`--memory-mib` and `--timeout` when investigating a failure.
-
-The JSON report defaults to `target/lua-libraries/report.json`. It records the
-tested CLI's SHA-256, manifest and module hashes, complete process output, and
-the native JIT execution count. Per-process scripts and result files stay in
-`target/lua-libraries/runs/<profile>/<variant>/<engine>/<case>/`.
-
-Focus a run without changing its pass criteria:
+### Focused runs and options
 
 ```sh
+# Run a single profile, engine, and case (same pass criteria as the full run)
 scripts/heavy.sh python3 integrations/lua-libraries/libraries.py run \
   --profile lua55 --engine tracing --case socket-loopback
+
+# Run only the stock reference suites
 scripts/heavy.sh python3 integrations/lua-libraries/libraries.py run \
   --reference-only --report target/lua-libraries/reference-report.json
+
+# Use an alternate workspace directory or CLI binary
+scripts/heavy.sh python3 integrations/lua-libraries/libraries.py run \
+  --dir /tmp/lua-libs --oximond /path/to/oximond
 ```
 
-`--dir` selects a separate download, source, module, and run directory.
-`--oximond` selects another CLI build. Rebuild the CLI after changing Rust code.
-Commands sharing a `--dir` wait on a lock, so a build cannot replace sources
-under a running suite.
+Key behaviors:
 
-## What runs
+- **Strict verification:** `prepare` replaces only extracted trees under `target/lua-libraries/source`; `build` restores pinned sources first and writes compile commands, diagnostics, undefined symbols, and `ldd` linkage to `target/lua-libraries/build-report.json`; `run` re-verifies archive and extracted source hashes before executing.
+- **No expected failures:** All 144 rows (`lua51`–`lua55`, `luajit21` x `interpreter`, `tracing`) must pass—any failed reference, assertion, missing completion marker, signal, or timeout fails the row.
+- **Resource limits:** Each child process runs under a 2 GiB address-space limit and 300-second deadline (override with `--memory-mib` and `--timeout`).
+- **Artifacts & locking:** Results go to `target/lua-libraries/report.json` (recording tested CLI SHA-256, manifest/module hashes, full stdout/stderr, and JIT native entry counts), with per-case scripts and outputs in `target/lua-libraries/runs/<profile>/<variant>/<engine>/<case>/`. Commands sharing a `--dir` synchronize via a lock. Remember to rebuild `oximond-cli` after Rust edits.
 
-LPeg runs its complete upstream `test.lua`, including the `re` module. A
-focused fixture checks pattern userdata, operator metamethods, table and named
-captures, recursive grammars, binary strings, and Lua match-time callbacks.
+## What each suite tests
 
-LuaSocket runs upstream `excepttest.lua`, `ltn12test.lua`, `mimetest.lua`, and
-`urltest.lua`. The TCP and UDP fixture opens ephemeral loopback ports. It checks
-binary sends, reads with an existing partial buffer, immediate timeouts,
-line reads, closed sockets, byte counters, MIME round trips, and protected
-errors. A Python HTTP server bound to `127.0.0.1` supplies a binary response to
-the real `socket.http` client. These tests do not contact public servers.
-The other upstream LuaSocket programs require separate services or external
-network access and are outside this local integration workload.
+- **LPeg 1.1.0:** Runs upstream `test.lua` (including `re`) plus a focused fixture covering pattern userdata, operator metamethods, table/named captures, recursive grammars, binary strings, and match-time Lua callbacks.
+- **LuaSocket 3.1.0:** Runs upstream `excepttest.lua`, `ltn12test.lua`, `mimetest.lua`, and `urltest.lua`, plus a loopback TCP/UDP fixture (ephemeral local ports testing binary sends, partial-buffer reads, immediate timeouts, line reads, closed sockets, byte counters, MIME round trips, protected errors) and a real `socket.http` client against a local Python HTTP server on `127.0.0.1` (no external network required).
+- **Teal 0.24.8:** Typechecks a generic typed program, runs the emitted Lua, and compares generated source and diagnostic positions/messages against the matching stock Lua runtime. The bootstrap test compiles `tl.tl` twice, verifies byte-identical second-pass output (and matching SHA-256 across Oximond and stock Lua), and compiles a typed fixture with it. (Teal emits Lua 5.1 output, and both cases run through Lua 5.5 as well.)
+- **Built-in Rust modules (`cjson`, `cjson.safe`, `struct`, `cmsgpack`):** Tests recursive JSON with `null`/Unicode escapes, binary strings, independent CJSON configs, sparse arrays, big/little-endian `struct` packing, and exact MessagePack encodings, plus 167 differential edge probes compared against Redis 7.4.2's Lua 5.1 runtime and C modules (preserving error argument positions/details while normalizing caller function names that differ between Lua 5.1 and modern Lua).
 
-Teal loads the upstream Lua compiler, typechecks a generic typed program,
-executes its generated Lua, and compares generated source and diagnostic
-positions/messages against the matching stock runtime. The bootstrap case
-typechecks and generates the complete `tl.tl` compiler twice. It loads the
-first generated compiler, verifies byte-identical second-pass output, and
-uses that compiler on a typed fixture. The report also compares SHA-256 hashes
-of the emitted compiler across Oximond and stock Lua. Teal documents support
-through Lua 5.4. Lua 5.5 still runs both cases here. Generated output explicitly
-targets Lua 5.1, which all six runtimes can execute.
+## Native ABI and tracing verification
 
-The Rust module fixture checks recursive JSON with null and Unicode escapes,
-binary strings, independent CJSON settings, protected errors and sparse arrays,
-fixed big/little endian struct bytes, and exact MessagePack integer/array bytes.
-An extended differential fixture probes invalid input, floating-point formatting,
-JSON settings, struct alignment and size quirks, and MessagePack integer bounds.
-It compares 167 probes. Error argument positions and details are preserved;
-the VM's caller function name is normalized because Lua 5.1 and modern Lua
-report those names differently.
-Its oracle is Redis's Lua 5.1 runtime and C modules for every Oximond profile.
-Redis defines these module formats independently of Oximond's language profile.
-
-## Native ABI and tracing execution
-
-This integration builds against Oximond's default Lua 5.1 C API. Its LPeg, LuaSocket, and compat53
-modules compile against `crates/oximond-capi/vendor/lua51`, with the pinned Lua
-5.1 `lualib.h` as a fallback. This remains true in Lua 5.2 through 5.5 language
-profiles. The reference modules compile against each stock runtime's matching
-headers. No module links another Lua library. `ldd` checks that boundary.
-
-Every process runs a bounded numeric Lua kernel before its library workload.
-Tracing rows require `OXIMOND_JIT_STATS` to report `native_entries > 0`. This proves
-the selected engine executed native Lua code in that process. It does not
-claim that Teal's entire compiler or a native module's C code passed through
-Oximond's JIT. Upstream suite logs can contain random chunk details or timing
-text, so their assertions and completion markers decide success. Focused
-fixtures compare exact stdout with their reference process.
+- **ABI boundary:** LPeg, LuaSocket, and `compat53` compile against Oximond's default Lua 5.1 C API (`crates/oximond-capi/vendor/lua51` plus pinned Lua 5.1 `lualib.h`) for *all* language profiles (`lua51`–`lua55` and `luajit21`). Reference modules compile against each stock runtime's own headers. `ldd` verifies that no module links an unintended Lua shared library.
+- **Proving native execution:** Every process runs a bounded numeric Lua kernel before its library workload, and tracing rows require `OXIMOND_JIT_STATS` to report `native_entries > 0`. This proves native JIT code executed in that process (it does not claim that all of Teal or C module code ran under the JIT). Upstream suites are judged by assertions and completion markers; focused fixtures require exact stdout equality with their reference runtime.

@@ -1,95 +1,74 @@
 # Valkey scripting integration
 
-This integration builds Valkey 8.1.3 twice. The stock build keeps its embedded
-Lua 5.1 implementation. The Oximond build uses the Lua 5.1 C ABI, Rust standard
-library and serializers, and Valkey's native BitOp module. `source.json` pins
-the upstream archive by SHA-256. Both builds apply the same checked-in patch;
-its Oximond changes are enabled only when `OXIMOND_LIBRARY` is set.
+This integration builds **Valkey 8.1.3** (archive pinned by SHA-256 in `source.json`) twice for differential testing:
 
-The Oximond server selects its language profile and execution mode through the
-`oximond_newstate_with_options` constructor. The harness runs `lua51`, `lua52`,
-`lua53`, `lua54`, `lua55`, and `luajit21` with interpreter and tracing execution.
-All profiles use the server's Lua 5.1 ABI. They compare Lua 5.1-compatible
-scripting operations against the same stock Valkey server.
+1. **Stock Valkey:** Uses Valkey's embedded Lua 5.1 interpreter.
+2. **Oximond Valkey:** Replaces stock Lua's VM objects with Oximond's Lua 5.1 C ABI static library, Oximond's pure-Rust standard library and serializers (`cjson`, `struct`, `cmsgpack`), and Valkey's native `bit` (BitOp) module.
+
+Both variants apply the same checked-in patch; Oximond hooks activate only when `OXIMOND_LIBRARY` is set. At runtime, the Oximond server selects its language profile and execution mode via `oximond_newstate_with_options`, testing all six profiles (`lua51`–`lua55`, `luajit21`) under both `interpreter` and `tracing` execution (12 rows total) against stock Valkey over the Lua 5.1 C ABI.
+
+## Prerequisites
+
+- Linux with Python 3.12+, a C/C++ compiler, GNU `make`, `binutils`, and the repository's Rust toolchain + native dependencies (`libffi`, etc.).
+- Valkey is built with libc allocation, TLS and RDMA disabled, and `--jobs 2` by default.
 
 ## Build and run
 
-The Linux dependencies are Python 3.12 or newer, a C/C++ compiler, GNU make,
-binutils, and the repository's Rust toolchain and native dependencies. The
-server uses libc allocation, disables TLS and RDMA, and builds with two jobs.
-
 ```sh
+# Check gate status
 scripts/heavy.sh --status
+
+# Build both stock and Oximond Valkey servers
 CARGO_BUILD_JOBS=2 scripts/heavy.sh python3 integrations/valkey/valkey.py \
   build all --jobs 2
+
+# Run the complete 12-row profile x mode matrix
 scripts/heavy.sh python3 integrations/valkey/valkey.py run
 ```
 
-`build` restores the pinned source in a separate directory for each variant.
-Its patch removes stock Lua VM objects from the Oximond build and keeps only
-the native BitOp library. The server links the Rust static library with its
-native dependencies. It checks constructor symbols in each resulting binary.
-Compile commands, errors, source pins, and patch hashes stay in
-`target/valkey/build-stock.json` and `target/valkey/build-oximond.json`.
-
-By default, the Oximond build compiles a private Lua 5.1 ABI static library
-with the bundled bridge. Its Cargo output stays in `target/valkey/cargo`,
-separate from the shared CLI and other ABI builds. The harness retains the
-linked library by content hash under `target/valkey/artifacts`.
-`--toolchain 1.98.1` selects an installed named Rust toolchain. To use an
-existing Lua 5.1 ABI library with the bundled bridge instead, pass
-`build --library /path/to/liboximond_capi.a`. This skips the Cargo build.
-`--build-library` forces a private build even when `--library` is supplied.
-`--source-root` builds the static library from an isolated source checkout.
-`--dir` chooses another generated build and run directory. Commands sharing
-that directory wait on a lock. `prepare all` downloads and applies the patch
-without building.
+### Focused runs and build options
 
 ```sh
+# Download and patch sources without compiling
+python3 integrations/valkey/valkey.py prepare all
+
+# Run a single profile and execution mode with a custom report path
 scripts/heavy.sh python3 integrations/valkey/valkey.py run \
   --profile lua55 --engine tracing --report target/valkey/lua55.json
+
+# Reuse a prebuilt Lua 5.1 ABI liboximond_capi.a (with bundled-bridge) to skip Cargo
+scripts/heavy.sh python3 integrations/valkey/valkey.py build oximond \
+  --library /path/to/liboximond_capi.a
 ```
 
-## Workload
+Additional build options:
 
-Every server listens only on a private UNIX socket. TCP is disabled. Persistence
-is disabled, and each variant, profile, and engine has its own working directory.
-Each server has a 2 GiB address-space limit. The harness terminates every server
-after its workload and kills an unresponsive process after five seconds.
+- `--toolchain <name>`: Select an installed named Rust toolchain (for example, `--toolchain 1.98.1`).
+- `--build-library`: Force a private `oximond-capi` build even when `--library` is provided.
+- `--source-root PATH`: Build `liboximond_capi.a` from an isolated checkout.
+- `--dir PATH`: Use an alternate build/run directory (commands sharing a `--dir` wait on a lock).
 
-The workload executes real server commands and embedded Lua:
+Build isolation details:
 
-- `EVAL` writes and retrieves a string containing zero and non-ASCII bytes.
-- `SCRIPT LOAD`, `SCRIPT EXISTS`, and `EVALSHA` test compilation, cache lookup,
-  argument arrays, key arrays, and reply conversion. `SCRIPT FLUSH` removes the
-  cached script; subsequent lookup and invocation must fail.
-- Script errors and `server.pcall` test exception handling and command errors.
-- Global checks exclude host IO, package loaders, FFI, and JIT controls. Ordinary
-  assignments and `rawset` must fail on readonly library tables.
-  The `os` table must expose only `clock`, matching Valkey's stock sandbox.
-- Rust CJSON, struct, and MessagePack serialize data inside Valkey; native BitOp
-  checks a C module call through Oximond's bridge.
-- `FUNCTION LOAD` and `FCALL` register and invoke a Lua function.
-  `FUNCTION FLUSH` removes its library and prevents another invocation.
-- A second connection observes `BUSY` from a running infinite script, issues
-  `SCRIPT KILL`, and checks that the server remains responsive.
+- `build` restores clean pinned sources in separate stock and Oximond trees, verifies exported constructor symbols, and logs compile commands, errors, source pins, and patch hashes to `target/valkey/build-stock.json` and `target/valkey/build-oximond.json`.
+- By default, the Oximond build compiles a private Lua 5.1 ABI `liboximond_capi.a` (with `bundled-bridge`) under `target/valkey/cargo`—isolated from the shared workspace `target/`—and archives linked libraries by content hash under `target/valkey/artifacts`.
 
-Oximond rows also verify `_VERSION` for their selected profile. A bounded numeric
-Lua kernel proves tracing execution through the actual VM's native execution
-counter. Interpreter rows require that counter to remain zero. This does not
-claim that every server callback or serializer runs in JIT code.
-The harness disables Valkey's timeout hook only for this final bounded kernel.
-Hooked scripts run in the interpreter so Oximond can preserve instruction-hook
-behavior. The infinite-script kill check runs with the timeout hook enabled.
+## What the workload verifies
 
-`target/valkey/report.json` records all twelve profile and engine results,
-binary hashes, source and patch pins, exact binary replies, and native counters.
-Common replies must match stock Valkey. Expected error categories are checked
-by their message fragments because call locations differ between Lua runtimes.
-There are no expected failures or skipped profiles. Server and process logs
-stay under `target/valkey/runs/`.
+Every test server runs completely isolated: private UNIX domain socket only (TCP and persistence disabled), separate working directory per variant/profile/engine, 2 GiB address-space cap, and forced termination after 5 seconds if unresponsive.
 
-The patch retains Valkey's table readonly checks and global allow lists. It
-removes extra globals from Oximond's full standard library after library
-registration, before the script environments are frozen. It replaces the full
-OS library with Valkey's clock-only table.
+The script workload exercises real Valkey commands and embedded Lua:
+
+- **`EVAL`:** Stores and retrieves binary-safe strings containing NUL and non-ASCII bytes.
+- **`SCRIPT LOAD` / `SCRIPT EXISTS` / `EVALSHA` / `SCRIPT FLUSH`:** Tests script compilation, caching, `KEYS`/`ARGV` arrays, reply conversion, and cache invalidation.
+- **Errors & `server.pcall`:** Verifies Lua error propagation and protected server command error handling.
+- **Sandbox integrity:** Confirms host `io`, package loaders, `ffi`, and `jit` controls are absent, readonly library tables reject both normal assignments and `rawset`, and `os` exposes only `os.clock` (matching stock Valkey's sandbox—the patch trims extra Oximond globals and replaces `os` before freezing script environments).
+- **Serializers & native C modules:** Exercises Oximond's Rust `cjson`, `struct`, and `cmsgpack` plus Valkey's native C BitOp module through Oximond's C API bridge.
+- **`FUNCTION LOAD` / `FCALL` / `FUNCTION FLUSH`:** Registers, invokes, and flushes Valkey Lua function libraries.
+- **`BUSY` & `SCRIPT KILL`:** Runs an infinite script, confirms a second client observes `BUSY`, kills the script with `SCRIPT KILL`, and checks that the server stays healthy.
+- **Profile & JIT verification:** Verifies `_VERSION` matches the selected profile. A final bounded numeric kernel (with Valkey's instruction timeout hook temporarily disabled so tracing can compile, since hooked scripts intentionally stay interpreted to preserve hook semantics) asserts `native_entries > 0` for `tracing` rows and `0` for `interpreter` rows. (The `SCRIPT KILL` check runs with the timeout hook enabled.)
+
+## Reports and pass criteria
+
+- Results write to `target/valkey/report.json` (all 12 rows, binary hashes, source/patch pins, exact binary replies, and native counters); server logs live under `target/valkey/runs/`.
+- All 12 rows must pass—there are no expected failures or skipped profiles. Standard replies must match stock Valkey byte-for-byte; expected error responses check error category fragments since call-site formatting differs between Lua versions.

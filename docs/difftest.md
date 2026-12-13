@@ -1,220 +1,196 @@
 # Differential testing
 
-`oximond-difftest` builds valid Lua programs from a seed and runs them in
-oximond's execution modes. Each mode is compared with the stock interpreter for
-the profile (`lua5.1` through `lua5.5`, or `luajit`), and each JIT mode with
-oximond's own interpreter. It saves every mismatch with its source and a replay
-command, and reduces it on request.
+`oximond-difftest` generates valid, bounded Lua programs from deterministic seeds and runs each program across Oximond's execution modes. It compares every mode against the stock Lua interpreter for that profile (`lua5.1`–`lua5.5` or `luajit`) and compares each JIT mode against Oximond's own interpreter. Every mismatch is saved with its Lua source, raw outputs, diffs, and a replay command—and can be automatically minimized with `--reduce`.
+
+## Quick start
 
 ```sh
+# Build the test runner and the release CLI under test
 cargo build -p oximond-difftest
-scripts/heavy.sh -m 8G target/debug/oximond-difftest run --count 500 --oximond target/release/oximond
+cargo build --release -p oximond-cli
+
+# Inspect the generated Lua program for a single seed
+target/debug/oximond-difftest gen --seed 7 --profile lua54
+
+# Run a 500-seed campaign across all profiles and default modes
+scripts/heavy.sh -m 8G target/debug/oximond-difftest run \
+  --count 500 --oximond target/release/oximond
+
+# Replay a saved failure
 target/debug/oximond-difftest replay-file target/difftest/failures/lua54-7/case.lua
 ```
 
-Campaigns default to every profile and to these modes:
+## Execution modes
 
-| mode | what it runs |
-|---|---|
-| `interpreter` | the interpreter alone (`--execution interpreter`) |
-| `tracing-mir` | the JIT as it ships: MIR, with Cranelift for the trees MIR declines, the Peak tier and sides compiled apart |
-| `tracing-mir-profile` | the same, loading a trace profile recorded by an earlier run |
-| `tracing-mir-only` | MIR alone (`OXIMOND_JIT_BACKEND=mir-only`): what MIR declines stays in the interpreter, and no tree reaches the Peak tier |
+By default, campaigns test every profile across five execution modes:
+
+| Mode | What it runs |
+| --- | --- |
+| `interpreter` | Bytecode interpreter only (`--execution interpreter`) |
+| `tracing-mir` | Shipping JIT configuration: MIR default backend, with Cranelift for declined trees, Peak tier, and separately compiled sides |
+| `tracing-mir-profile` | `tracing-mir` replaying a trace profile recorded by an earlier run |
+| `tracing-mir-only` | MIR alone (`OXIMOND_JIT_BACKEND=mir-only`): declined trees stay interpreted and no tree enters the Peak tier |
 | `tracing` | Cranelift alone (`OXIMOND_JIT_BACKEND=cranelift`) |
 
-Every JIT mode compiles synchronously. Generated programs use in-memory Lua
-APIs and do not call filesystem or OS functions. Dynamic loading uses strings or
-readers that return strings.
+All default JIT modes compile synchronously (`OXIMOND_JIT_SYNC=1`) for deterministic trace installation. Generated programs use in-memory Lua APIs only (no host filesystem or OS calls), and dynamic loading uses strings or string-returning readers.
 
-## Two references
+## Two references: stock Lua and Oximond's interpreter
 
-The stock interpreter judges every mode. Oximond's interpreter judges the JIT
-modes too, exactly and without float tolerance. That comparison shows up in the
-signature as `MODE:vs-interpreter:CATEGORY`, such as
-`tracing-mir-only:vs-interpreter:stdout@o12`, and in `diff-vs-interpreter.txt`.
-It is added when it says something the stock comparison does not:
+Every mode is compared against the stock interpreter, and every JIT mode is also compared against Oximond's interpreter (byte-for-byte, with no float tolerance). Interpreter-vs-JIT mismatches appear in signatures as `MODE:vs-interpreter:CATEGORY` (for example, `tracing-mir-only:vs-interpreter:stdout@o12`) and are written to `diff-vs-interpreter.txt` whenever they add information beyond the stock comparison:
 
-- With no stock interpreter for the profile, the case is a mismatch if a JIT
-  mode differs from the interpreter. Otherwise it stays inconclusive.
-- When the interpreter itself differs from stock Lua, a JIT mode that differs
-  from the interpreter as well is a JIT bug hidden behind an interpreter bug.
-- When the interpreter matches stock Lua, a JIT mode that differs from one
-  differs from the other, and the stock entry already names it.
+- **No stock interpreter installed:** If a JIT mode differs from Oximond's interpreter, the case is a `mismatch`; otherwise it stays `inconclusive`.
+- **Interpreter already differs from stock Lua:** If a JIT mode *also* differs from Oximond's interpreter, the mismatch flags a JIT bug hidden behind an interpreter bug.
+- **Interpreter matches stock Lua:** Any JIT mismatch against stock Lua already implies a mismatch against the interpreter, so only the stock entry is recorded.
 
-The comparison needs the `interpreter` mode in `--modes`.
+This secondary comparison requires `interpreter` to be included in `--modes`.
 
-## Probes
+## Runtime and library probes
 
-Each generated program also runs bounded probes once, outside its hot loops.
-Seeds vary calls with nil arguments and multiple returns, closure state,
-coroutine lifecycle, debug hooks and inspected values, mixed value types,
-metatables, globals, protected errors, and control flow with yields or loop
-exits. Observations are compared against the stock interpreter.
+Outside its hot loops, each generated program runs bounded one-shot probes covering edge cases across the runtime and standard libraries:
 
-The probe families are `runtime_functions`, `runtime_coroutines`,
-`debug_probes`, `runtime_types`, `runtime_metatables`, `runtime_control`,
-`profile_libraries`, and `utf8`. Library probes follow the selected profile:
+| Probe family | What it exercises |
+| --- | --- |
+| `runtime_functions` | Calls with `nil` arguments, multiple returns, closure state |
+| `runtime_coroutines` | Coroutine creation, resume/yield lifecycle, errors |
+| `debug_probes` | Debug hooks and stack/value inspection |
+| `runtime_types` | Mixed value types and conversions |
+| `runtime_metatables` | Metatables, globals, protected errors |
+| `runtime_control` | Yields, loop exits, weak-table reclamation, close handlers |
+| `profile_libraries` | Profile-specific APIs: `string.pack`, integer math, `table.move`, legacy 5.1 APIs, `bit32` (5.2), `bit` (LuaJIT), `table.create`/lexical globals/named varargs (5.5), `string.dump`/`load` round trips |
+| `utf8` | UTF-8 characters, malformed bytes, offsets, partial ranges (5.3+), strict/lax decoding (5.4+) |
 
-- Lua 5.3 and later test UTF-8 characters, malformed bytes, byte offsets,
-  iterator control arguments and partial ranges. Lua 5.4 and later also test
-  strict and lax decoding.
-- Modern profiles test string packing, integer math and table moves. Older
-  profiles test legacy math and table APIs.
-- Lua 5.2 adds `bit32`. LuaJIT adds `bit`.
-- Lua 5.5 probes also cover lexical global declarations, named varargs and
-  `table.create`.
-
-Dump/load round trips, varied packing formats and weak-table reclamation run as
-bounded probes too.
-
-Use `--exclude` to leave selected probe families out while investigating a
-different feature. `--exclude utf8` removes both UTF-8 probes and generated
-UTF-8 expressions. The original random statements remain part of the program. A
-probe stays together during reduction so its setup and cleanup cannot be
-removed separately.
-
-## JIT against the interpreter
-
-`oximond-difftest run-jit` tests the tracing JIT against oximond's own
-interpreter. No stock Lua is needed. The property: for every generated program
-and profile, each variant prints what `--execution interpreter` prints, ends
-with the same error message and position if the program errors, and fails or
-succeeds the same way.
-
-The oracle is `oximond --compat P --execution interpreter case.lua`
-(`--interpreter-oracle` on the other subcommands). An uncaught Lua error in
-the oracle is a result to match, not a generator bug.
-
-The variants are execution modes, selected with `--variants` (or `--modes`).
-The default is the first four. Each variant is its own process, because
-`OXIMOND_JIT_BACKEND` is read once.
-
-| variant | what it runs |
-|---|---|
-| `tracing-mir` | the JIT as it ships: MIR, the default backend (`OXIMOND_JIT_BACKEND=mir` set explicitly), with Cranelift for what MIR declines |
-| `tracing-mir-profile` | the same, loading a profile recorded by an earlier `tracing-mir` run |
-| `tracing-mir-only` | MIR with no Cranelift at all (`OXIMOND_JIT_BACKEND=mir-only`) |
-| `tracing` | Cranelift alone |
-| `tracing-profile` | Cranelift loading a profile recorded by an earlier Cranelift run of the same program |
-| `tracing-mir-crossprofile` | MIR loading a profile recorded under Cranelift |
-| `tracing-async`, `tracing-mir-async` | background compilation, not in the default set because install timing varies |
-
-Under `OXIMOND_JIT_BACKEND=mir-only` a tree MIR declines is rejected and its
-loop stays in the interpreter, a side compiled apart from its tree is declined,
-and no tree moves up to the Peak tier, which compiles with Cranelift.
-
-A profile variant records first (`--trace-profile-record`, in
-`trace-profiles/` inside the case directory), then runs again with
-`--trace-profile-load`. The load run is the one compared. If the recording run
-leaves no profile, it stands in for the variant, so a crash there still shows.
-MIR is Oximond's default backend. The Cranelift variants set
-`OXIMOND_JIT_BACKEND=cranelift` and the MIR variants set `mir`, so neither
-depends on the default or an inherited value.
-
-### Hot-loop programs
-
-`run-jit` uses `generate_hot_seed`, an opt-in bias in the generator (`--hot` on
-`gen` and `replay`). It drops the probes that run once and builds loops that pass
-the hot threshold: kernels of thousands of trips with array and record reads and
-writes, calls to local functions, closures and upvalue writes, string building and
-string-keyed tables, mid-loop type changes that force guard exits and side
-traces, nested loops, branches, protected calls and operator classes. Cold
-sections between kernels give loops that rejoin. A `HotKnobs` value (sections,
-statements per loop, trips, depth, extra value types, feature mask) sets the
-shape. The seed alone draws the knobs, so `replay --seed N --hot` reproduces a
-program. Default generation is unchanged.
-
-A comparison in which nothing ran native code proves nothing, so a run reports,
-per variant and profile, how many cases entered native code and how many trees MIR
-compiled versus handed back to Cranelift (`report.md`, section "JIT variants
-against the interpreter"). `run-jit` exits 1 if a variant's native share is below
-`--min-native-share` (default 0.6) or a MIR variant compiled no tree through MIR.
-`tracing-mir-only` has no share floor: its share measures how much MIR takes,
-and the other variants run the same programs.
-Tracing runs print statistics only when the program ends without an error, so
-cases that end in an error count as not native, and the report lists them.
-
-### Output of a mismatch
-
-A mismatch is saved under `failures/PROFILE-SEED/` like any other: `case.lua`, the
-oracle's output (`oracle.stdout`, `oracle.stderr`), each variant's output,
-`diff.txt`, and `meta.txt` with the variant in the signature (`tracing-mir:stdout@o12`)
-and a `replay_file` and `replay_seed` command. `--reduce` also writes `minimized/`.
+Use `--exclude` to skip a probe or feature family while investigating another issue:
 
 ```sh
-scripts/heavy.sh -m 16G target/debug/oximond-difftest run-jit \
-    --seeds 0..300 --profiles lua51,lua54,lua55,luajit21 --jobs 8 --reduce
-oximond-difftest replay-file failures/lua54-17/case.lua --profile lua54 \
-    --interpreter-oracle --modes tracing-mir --oximond target/release/oximond
+# Skip UTF-8 probes and generated UTF-8 expressions
+scripts/heavy.sh -m 8G target/debug/oximond-difftest run \
+  --count 200 --exclude utf8 --oximond target/release/oximond
 ```
 
-### Property test
+During reduction (`--reduce`), each probe stays intact as a unit so setup and cleanup are never split apart.
 
-`cargo test -p oximond-difftest --test jit_property` runs the same property with
-proptest. The strategy draws a seed, a profile and the knobs. When a case fails,
-proptest shrinks the knobs, the difftest reducer shrinks the program, and the
-failure message has the reduced program, its signature and a one-line replay
-command. Every program starts with a fixed anchor loop that the trace compiler
-always compiles. The 60% check does not count it: it counts native entries
-beyond what the anchor alone gives under the same variant and profile (measured
-once per profile in each run), so the random sections have to compile too. The
-default is 4 cases under each `run-jit` variant plus 8 light cases under `tracing` and
-`tracing-mir`, from proptest seed 0, so it is deterministic. It takes 40 to
-105 s with the debug binary on a loaded machine (load average 13). The run also
-fails if a variant entered native code in less than 60% of the cases or no MIR
-variant compiled a tree beyond the anchor's.
+## Testing the JIT against Oximond's interpreter (`run-jit`)
 
-| variable | meaning |
-|---|---|
-| `OXIMOND_DIFFTEST_OXIMOND` | binary under test, absolute path (use the release build for long runs); default `target/debug/oximond`, built if missing |
-| `OXIMOND_PROPTEST_CASES` | number of programs run under every variant (default 4) |
-| `OXIMOND_PROPTEST_LIGHT_CASES` | extra programs run under `tracing` and `tracing-mir` only (default 8) |
-| `OXIMOND_PROPTEST_SEED` | proptest's own seed, to draw other programs (default 0) |
-| `OXIMOND_PROPTEST_ASYNC` | `1` adds `tracing-async` and `tracing-mir-async` (background compilation) to the four synchronous variants |
-| `OXIMOND_PROPTEST_MIN_NATIVE` | least native share per variant (default 0.6) |
-| `OXIMOND_PROPTEST_MIN_TRIPS`, `OXIMOND_PROPTEST_MAX_TRIPS` | trip-count knob bounds (default 4000 and 8000) |
-| `OXIMOND_PROPTEST_VERBOSE` | print the knobs and native entries of each case |
+`run-jit` checks JIT correctness directly against Oximond's own interpreter—**no stock Lua binaries are required**. For every generated program and profile, each JIT variant must print the exact same stdout as `--execution interpreter`, produce the same error message and source position on uncaught errors, and succeed or fail identically.
 
-The same file tests the harness against fake binaries: a variant that prints
-something else is caught, shrunk to the minimal knobs and reduced; a wrong
-profile load is caught; a run with no native code, or a MIR variant with no MIR
-compile, fails.
+- The oracle is `oximond --compat P --execution interpreter case.lua` (also available via `--interpreter-oracle` on other subcommands).
+- An uncaught Lua error in the oracle is treated as expected behavior to match, not a generator bug.
+- Each variant runs in its own process because `OXIMOND_JIT_BACKEND` is read once at startup.
+
+### Variants
+
+Select variants with `--variants` (or `--modes`). The default is the first four:
+
+| Variant | What it runs |
+| --- | --- |
+| `tracing-mir` | Default shipping JIT (`OXIMOND_JIT_BACKEND=mir` with Cranelift fallback) |
+| `tracing-mir-profile` | `tracing-mir` loading a trace profile recorded by an earlier `tracing-mir` run |
+| `tracing-mir-only` | MIR only (`OXIMOND_JIT_BACKEND=mir-only`; declined trees stay interpreted, no Peak tier or separately compiled sides) |
+| `tracing` | Cranelift only (`OXIMOND_JIT_BACKEND=cranelift`) |
+| `tracing-profile` | Cranelift loading a profile recorded by an earlier Cranelift run |
+| `tracing-mir-crossprofile` | MIR loading a profile recorded under Cranelift |
+| `tracing-async`, `tracing-mir-async` | Background compilation (excluded by default because install timing varies) |
+
+Profile variants record a profile into `trace-profiles/` inside the case directory (`--trace-profile-record`), then run again with `--trace-profile-load` and compare the load run. If recording produces no profile (for example, due to a crash), the recording run itself is compared so failures still surface. Both `mir` and `cranelift` variants set `OXIMOND_JIT_BACKEND` explicitly so inherited environment variables cannot skew results.
+
+### Hot-loop generator (`--hot`)
+
+`run-jit` uses `generate_hot_seed` (available via `--hot` on `gen` and `replay`). It drops one-shot probes and generates hot kernels of thousands of iterations exercising:
+
+- array and record reads/writes,
+- local function calls, closures, and upvalue writes,
+- string construction and string-keyed tables,
+- mid-loop type/shape changes that force guard exits and side traces,
+- nested loops, branches, protected calls, and operator classes,
+- cold sections between kernels so loops rejoin.
+
+A `HotKnobs` struct (sections, statements per loop, trip count, depth, extra value types, feature mask) shapes each program and is derived deterministically from the seed, so `replay --seed N --hot` reproduces it exactly.
+
+To ensure native code actually executed, `run-jit` reports native entry counts and MIR-vs-Cranelift tree counts per variant and profile (in `report.md`, under *"JIT variants against the interpreter"*). It exits with status `1` if:
+
+- any variant (other than `tracing-mir-only`) enters native code in fewer than `--min-native-share` of cases (default `0.6`), or
+- a MIR variant compiles zero trees through MIR.
+
+(`tracing-mir-only` has no share floor—its share measures MIR coverage directly. Because tracing prints stats only on clean exits, erroring cases count as non-native and are listed separately in the report.)
+
+### Running `run-jit` and inspecting mismatches
+
+Mismatches are saved under `failures/<PROFILE>-<SEED>/` with `case.lua`, `oracle.stdout`/`oracle.stderr`, each variant's output, `diff.txt`, `meta.txt` (including signature like `tracing-mir:stdout@o12` plus `replay_file` and `replay_seed` commands), and `minimized/` when `--reduce` is passed:
+
+```sh
+# Run 300 hot-loop seeds across 4 profiles and minimize any mismatches
+scripts/heavy.sh -m 16G target/debug/oximond-difftest run-jit \
+  --seeds 0..300 --profiles lua51,lua54,lua55,luajit21 --jobs 8 --reduce
+
+# Replay a single failure against Oximond's interpreter
+target/debug/oximond-difftest replay-file failures/lua54-17/case.lua \
+  --profile lua54 --interpreter-oracle --modes tracing-mir \
+  --oximond target/release/oximond
+```
+
+### Proptest JIT property suite
+
+`jit_property` runs the same JIT-vs-interpreter property under `proptest`, shrinking both generator knobs and Lua source on failure and printing a one-line replay command:
+
+```sh
+# Default deterministic run (seed 0: 4 full-variant cases + 8 light cases)
+cargo test -p oximond-difftest --test jit_property
+
+# Extended run with release binary and custom seed
+OXIMOND_DIFFTEST_OXIMOND="$PWD/target/release/oximond" \
+OXIMOND_PROPTEST_CASES=500 \
+OXIMOND_PROPTEST_SEED=7 \
+  scripts/heavy.sh -m 16G cargo test --release -p oximond-difftest --test jit_property
+```
+
+Every generated program starts with a fixed anchor loop that always compiles; the 60% native-share check counts only native entries *beyond* that anchor so random sections must compile too. Default execution takes ~40–105 seconds with a debug binary on a loaded machine. The test file also validates the harness itself against fake binaries (catching output mismatches, bad profile loads, missing native entries, or zero MIR compiles).
+
+| Environment variable | Meaning |
+| --- | --- |
+| `OXIMOND_DIFFTEST_OXIMOND` | Absolute path to binary under test (default `target/debug/oximond`, built if missing; use release for long runs) |
+| `OXIMOND_PROPTEST_CASES` | Programs tested across all variants (default `4`) |
+| `OXIMOND_PROPTEST_LIGHT_CASES` | Extra programs tested under `tracing` and `tracing-mir` only (default `8`) |
+| `OXIMOND_PROPTEST_SEED` | Proptest seed for drawing different programs (default `0`) |
+| `OXIMOND_PROPTEST_ASYNC` | Set to `1` to add `tracing-async` and `tracing-mir-async` |
+| `OXIMOND_PROPTEST_MIN_NATIVE` | Minimum native-execution share per variant (default `0.6`) |
+| `OXIMOND_PROPTEST_MIN_TRIPS`, `OXIMOND_PROPTEST_MAX_TRIPS` | Trip-count knob bounds (default `4000` and `8000`) |
+| `OXIMOND_PROPTEST_VERBOSE` | Print knobs and native entries for each case |
 
 ### Long campaigns
 
 ```sh
+# Two-hour randomized JIT campaign across all 6 profiles
 scripts/heavy.sh -m 16G target/release/oximond-difftest run-jit \
-    --duration 2h --master-seed 1 --jobs 8 --reduce --oximond target/release/oximond
-OXIMOND_DIFFTEST_OXIMOND=$PWD/target/release/oximond OXIMOND_PROPTEST_CASES=500 \
-OXIMOND_PROPTEST_SEED=7 scripts/heavy.sh -m 16G cargo test --release -p oximond-difftest --test jit_property
+  --duration 2h --master-seed 1 --profiles all --jobs 8 --reduce \
+  --oximond target/release/oximond
 ```
 
-The property draws from all six profiles (lua51 to lua55 and luajit21).
-`run-jit` defaults to the four oracle profiles; pass `--profiles all` for the
-six. Pass `--size small|medium|large` to change the section count, and
-`--variants` to cover one variant or the async ones. A run that loads a trace
-profile gets four times the per-process timeout: loading a profile keeps the
-interpreter off its fast loop for the whole program, so such a run took about
-7 times as long as the oracle on a program that is mostly interpreted. That
-speed cliff is an open profile-path issue (see the MIR proptest notes). A mismatch is a bug in the JIT,
-the profile path or the MIR backend. Reduce it, fix it or add it to the known-bug
-corpus with the interpreter's output as `.stdout`.
+Tips:
+
+- `jit_property` draws from all six profiles; `run-jit` defaults to the four oracle profiles (pass `--profiles all` for all six).
+- Use `--size small|medium|large` to adjust section counts and `--variants` to target specific backends or async modes.
+- Trace-profile load runs receive 4x the per-process timeout because loading a profile currently keeps the interpreter off its fast loop for the entire program (~7x slower than the oracle on mostly-interpreted scripts; this is an open profile-path issue—see the MIR proptest notes).
+- Any mismatch indicates a bug in the JIT, profile path, or MIR backend: minimize it, fix it, or add it to the known-bug corpus with the interpreter's `.stdout`.
 
 ## Other subcommands
 
-`run-rejections` compares compiler acceptance of invalid chunks, `run-fixtures`
-checks isolated filesystem and OS behavior, and `run-workloads` reports native
-activity for separate hot workloads.
+- `run-rejections`: Compares compiler rejection of invalid Lua chunks against stock Lua.
+- `run-fixtures`: Checks isolated filesystem and OS behaviors.
+- `run-workloads`: Runs dedicated hot workloads and reports native JIT activity.
 
 ## Trace profiles
 
-Pass `--trace-profile-record-dir DIR` to a difftest run to record a separate
-profile for each tracing case and mode. A later run with
-`--trace-profile-load-dir DIR` loads those profiles. Interpreter cases are
-unaffected.
+Pass `--trace-profile-record-dir DIR` to record one trace profile per tracing case and mode, and `--trace-profile-load-dir DIR` on a later run to replay them (interpreter cases are unaffected):
+
+```sh
+scripts/heavy.sh -m 8G target/debug/oximond-difftest run \
+  --count 100 --trace-profile-record-dir target/difftest-profiles
+scripts/heavy.sh -m 8G target/debug/oximond-difftest run \
+  --count 100 --trace-profile-load-dir target/difftest-profiles
+```
 
 ## Known-bug corpus
 
-`crates/oximond-difftest/corpus` holds reduced repros of known bugs with their
-stock output. `cargo test -p oximond-difftest` replays them and fails when a
-bug's signature changes or goes away. See `crates/oximond-difftest/README.md`.
+`crates/oximond-difftest/corpus/` stores reduced repros of known bugs alongside their expected stock output. Running `cargo test -p oximond-difftest` replays the entire corpus and fails if any bug's signature changes or is fixed (so fixes update the corpus).
+
+See [`crates/oximond-difftest/README.md`](../crates/oximond-difftest/README.md) for full details on the generator, observation format, verdicts, resource limits, corpus workflow, and campaign records.

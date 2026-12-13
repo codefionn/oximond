@@ -1,103 +1,62 @@
-# CI
+# CI and local verification
 
-Every pipeline runs its jobs through `scripts/ci.sh`, the same entry point a
-local run uses, so CI and a developer's machine cannot drift apart.
+Every CI pipeline runs its jobs through [`scripts/ci.sh`](../scripts/ci.sh)—the same entry point developers run locally—so CI behavior and local checks never drift apart.
+
+## Running CI targets locally
 
 ```sh
-scripts/ci.sh              # everything (the default)
-scripts/ci.sh check        # fmt + clippy + ledger
-scripts/ci.sh test wasm    # the workspace tests and the wasm smoke test
+scripts/ci.sh              # Run the full default gate (check + ci)
+scripts/ci.sh check        # Fast checks: fmt + clippy + ledger
+scripts/ci.sh test wasm    # Run specific targets in order
+scripts/ci.sh windows      # Cross-compile for Windows and run Wine smoke tests
 ```
 
-## Targets
+Outside CI, heavy targets (`clippy`, `test`, `conformance`) automatically queue through `scripts/heavy.sh` to share host CPU and memory safely. Set `OXIMOND_CI_NO_GATE=1` to bypass the gate on a dedicated machine.
 
-| target | what it runs |
+## Target reference
+
+| Target | What it runs |
 | --- | --- |
-| `fmt` | `cargo fmt` over the workspace |
-| `clippy` | `cargo clippy` over every workspace target, then over `oximond` with `--no-default-features --features cranelift-0.130,bincode-1` |
-| `ledger` | validates `tests/conformance` sources and ledger manifests |
-| `test` | `cargo test` over the workspace, built with the `ci` profile |
-| `wasm` | wasm32 build of the library and `tests/wasm-smoke` under node |
-| `windows` | Windows build of the CLI and `tests/windows-smoke` under wine (not in `all`) |
-| `conformance` | the release CLI and the pinned conformance corpora |
-| `package` | packages every publishable crate, no build and no upload |
-| `publish` | publishes every publishable crate to crates.io |
-| `check` | `fmt` + `clippy` + `ledger` |
-| `ci` | `test` + `wasm` + `conformance` |
-| `all` | `check` + `ci` (the default) |
+| `fmt` | `cargo fmt --all -- --check` across the workspace |
+| `clippy` | `cargo clippy` on all workspace targets, plus `oximond` with `--no-default-features --features cranelift-0.130,bincode-1` |
+| `ledger` | Validates `tests/conformance` source and ledger manifests (`oximond-conformance check-ledger`) |
+| `test` | `cargo test --locked --workspace --profile ci` |
+| `wasm` | Builds `oximond` for `wasm32-unknown-unknown` and runs `tests/wasm-smoke` under Node.js |
+| `windows` | Cross-compiles `oximond-cli` for `x86_64-pc-windows-gnu` via `cargo-zigbuild` and runs `tests/windows-smoke` under Wine (excluded from `all`) |
+| `conformance` | Builds the release CLI and runs the pinned conformance suites |
+| `package` | Packages every publishable crate without building or uploading |
+| `publish` | Publishes every publishable crate to crates.io in dependency order |
+| `check` | Shorthand for `fmt` + `clippy` + `ledger` |
+| `ci` | Shorthand for `test` + `wasm` + `conformance` |
+| `all` | Shorthand for `check` + `ci` (the default when no target is given) |
 
-The `conformance` target downloads the pinned corpora into
-`.oximond/conformance` (never vendored) and then runs `run` against
-`target/release/oximond`, whose per-test deadline is calibrated for optimized
-code. `OXIMOND_CI_REPORT=FILE` additionally writes the run report to `FILE`;
-the GitLab and GitHub pipelines upload it as an artifact. See
-[conformance suites](conformance.md) for the ledgers.
+### Target details
 
-The `test` target builds with the `ci` profile from `Cargo.toml`: the dev
-profile at `opt-level = 1` (dependencies at 2) with line tables only. Debug
-assertions and overflow checks stay on. Unoptimized, the trace tests ran
-about 7x slower and kept the GitHub test job busy for over an hour. The
-profile's binaries land in `target/ci`, apart from `target/debug`.
+- **`test` (`ci` profile):** Uses `[profile.ci]` from `Cargo.toml` (`opt-level = 1`, dependencies at `opt-level = 2`, line tables only, debug assertions and overflow checks enabled). Unoptimized trace tests run roughly 7x slower and pushed GitHub test jobs past an hour. Artifacts are written to `target/ci`, separate from `target/debug`.
+- **`conformance`:** Downloads pinned corpora into `.oximond/conformance` (never vendored) and runs `oximond-conformance run` against `target/release/oximond`, whose per-test timeout is calibrated for optimized code. Set `OXIMOND_CI_REPORT=FILE` to also write the conformance report to a file (uploaded as a CI artifact on GitLab and GitHub). See [Conformance suites](conformance.md).
+- **`package` and `publish`:** Operates on all workspace members without `publish = false`—namely `oximond`, `oximond-capi`, and `oximond-cli`. (`oximond-conformance` and `oximond-difftest` embed repo files and carry `publish = false`.) `package` checks crates.io metadata and rewritten workspace version requirements. `publish` uploads crates in dependency order, waits out crates.io's new-crate rate limit, and skips crates already present in the index so partial releases can resume cleanly. `publish` requires `CARGO_REGISTRY_TOKEN` and `jq` on `PATH` and is run only by the GitHub release workflow.
+- **`clippy`:** Reports workspace pedantic lints without failing on warnings today; add `-- -D warnings` to the `clippy` target once existing warnings are cleared.
 
-The `package` target packages every workspace member without `publish =
-false` and checks the metadata crates.io requires and the version
-requirements `cargo publish` rewrites the workspace path edges to. The
-`publish` target uploads the same set to crates.io in dependency order,
-waiting out the registry's new-crate rate limit and resuming past crates
-that are already in the index, so a rerun after a partial upload picks up
-where the last attempt stopped. `publish` needs `CARGO_REGISTRY_TOKEN` and
-jq on the `PATH`; only the GitHub release workflow runs it. The published
-set is the product crates `oximond`, `oximond-capi` and `oximond-cli`; the
-`oximond-conformance` and `oximond-difftest` harnesses carry `publish =
-false` — they embed checkout files and only build inside the repository.
+## CI pipelines
 
-## Pipelines
+- **GitLab (`.gitlab-ci.yml`):** Full pipeline with `version` (tags only), `check` (`fmt`, `clippy`, `ledger`), and `test` (`test`, `wasm`, `conformance`). Caches the Cargo registry and `.oximond/conformance` between runs and uploads the conformance report as an artifact.
+- **GitHub Actions (`.github/workflows/`):**
+  - `check.yml` and `ci.yml` run on branches and pull requests (`check.yml` also runs `package`).
+  - `release.yml` runs on `v*.*.*` tags, validates the version gate, runs the full gate, and runs `publish`.
+  - Runners pin Rust via `dtolnay/rust-toolchain`, download corpora fresh per run (no shared cache assumed), and upload the conformance report as an artifact.
+- **Forgejo Actions (`.forgejo/workflows/wasm.yml`):** Runs the `wasm` target in a `rust:1.97.1-trixie` container on the `docker` runner label, leaving output in the job log.
 
-- `.gitlab-ci.yml` — the full pipeline: `version` (tags only), `check`
-  (`fmt`, `clippy`, `ledger`), `test` (`test`, `wasm`, `conformance`). Job
-  caches keep the cargo registry and the corpora between runs, and the
-  conformance report is uploaded as an artifact.
-- `.github/workflows/` — the same full pipeline as GitHub Actions:
-  `check.yml` and `ci.yml` on branches and pull requests, `release.yml` on
-  `v*.*.*` tags. Jobs run on GitHub-hosted runners with the toolchain pinned
-  through `dtolnay/rust-toolchain`; no shared cache is assumed, so corpora
-  are downloaded per run, and the conformance report is uploaded as a run
-  artifact. `check.yml` additionally packages the publishable crates, and
-  `release.yml` publishes them to crates.io after its gate passes (below).
-- `.forgejo/workflows/wasm.yml` — the `wasm` target on Forgejo Actions: one
-  job in a `rust:1.97.1-trixie` container on the `docker` runner label. The
-  report stays in the job log there.
+## Release version gate
 
-Clippy reports the workspace's pedantic lints without failing on them; add
-`-- -D warnings` to the `clippy` target once the warnings are gone.
-
-## Version gate
-
-A `v*.*.*` tag only passes the release gate when it names the workspace
-version from `Cargo.toml` — the `version` job in `.gitlab-ci.yml` and the one
-in `.github/workflows/release.yml` refuse the pipeline otherwise. The tag
-pipeline then re-runs the full gate. On GitHub the `publish` job then
-releases every workspace crate without `publish = false` to crates.io; the
-GitLab and Forgejo pipelines still only gate the tag.
+A `v*.*.*` tag passes the release pipeline only when its version matches the workspace version in `Cargo.toml`. Both `.gitlab-ci.yml` and `.github/workflows/release.yml` reject mismatched tags before running the full gate. On GitHub, a passing tag pipeline publishes the product crates to crates.io; GitLab and Forgejo only gate the tag.
 
 ## Runner requirements
 
-- a Rust toolchain with a C/C++ toolchain (tests compile native modules, the
-  Lua 5.4/5.5 conformance tests build `lib2-v2.so`) and node for the wasm
-  target — the GitLab and Forgejo jobs get these from their `rust` image, the
-  GitHub jobs from the runner image plus `dtolnay/rust-toolchain`;
-- internet access for the pinned corpus downloads (lua.org tarballs and one
-  pinned GitHub checkout);
-- 4 GiB of memory minimum for the `test` and `conformance` jobs — each
-  conformance test process runs under its own 4 GiB address-space cap — with
-  8 GiB comfortable for the thin-LTO release build.
+- **Toolchains:** Rust + C/C++ compiler (tests build native modules; Lua 5.4/5.5 conformance builds `lib2-v2.so`) and Node.js (`>= 14.8`) for `wasm`. GitLab and Forgejo get these from their `rust` container image; GitHub uses the runner image plus `dtolnay/rust-toolchain`.
+- **Network:** HTTPS access to download pinned conformance corpora (lua.org tarballs and one pinned GitHub checkout).
+- **Memory:** Minimum 4 GiB RAM for `test` and `conformance` (each conformance test process has a 4 GiB address-space cap); 8 GiB is comfortable for the thin-LTO release build.
+- **Secrets:** No secrets are required to run the CI gate. Only the GitHub `publish` job reads `CARGO_REGISTRY_TOKEN` from the `crates-io` environment.
 
-No CI/CD variables or secrets are required to gate; the GitHub `publish` job
-takes a crates.io token from the `crates-io` environment's
-`CARGO_REGISTRY_TOKEN` secret.
+## Local-only heavy workloads
 
-## Not in CI
-
-Differential testing, benchmarks, and the Luanti, Neovim, Valkey and Lua
-library integrations are local heavy workloads; run them through
-`scripts/heavy.sh` as described in the repository guides.
+Differential testing (`oximond-difftest`), benchmarks (`benchmarks/`), and the Luanti, Neovim, Valkey, and Lua library integrations (`integrations/`) are not part of CI. Run them locally through `scripts/heavy.sh` as documented in their respective guides.
