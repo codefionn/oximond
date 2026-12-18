@@ -1931,7 +1931,7 @@ impl<T: Target> Compiler<T> {
         cc: Cc,
     ) -> Option<Inst> {
         if ty != Ty::I64
-            || !matches!(cc, Cc::Eq | Cc::Ne)
+            || !matches!(cc, Cc::Eq | Cc::Ne | Cc::Ult | Cc::Ule | Cc::Ugt | Cc::Uge)
             || self.is_const(a)
             || !self.is_const(b)
             || !(0..=127).contains(&self.kbits[b as usize])

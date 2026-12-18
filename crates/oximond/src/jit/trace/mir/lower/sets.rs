@@ -292,9 +292,208 @@ impl Lowerer<'_, '_> {
     /// to move nothing the loop holds; the words of every binding the loop
     /// holds are compared with the ones the VM wrote back, and a difference
     /// leaves through the guard, where the interpreter stores the same value
-    /// under the same key again. Under a strict header the guard leaves
-    /// before anything is stored, and the loop that is entered again checks
-    /// its plan again.
+    /// In [`Lowerer::range_checks`]: for a root loop with no rejoining sides
+    /// and a clean body whose proven boolean `ArraySet`s write through a
+    /// header, proves `flags != 0` (solid table) and that `border` cannot be
+    /// hit by any iteration of the loop (`border >= len` or strictly outside
+    /// the monotonic start). Any binding that passes can overwrite any
+    /// non-reference slot (`tag < STRING`) directly with a single immediate
+    /// byte compare (`cmp byte [base+off], 4`).
+    pub(super) fn prove_fast_fills(
+        &mut self,
+        plan: &RangePlan,
+        shadows: &[(usize, Val)],
+        entry: (u32, u32),
+    ) -> Res<Vec<u32>> {
+        if self.member != 0 || self.rejoin {
+            return Ok(Vec::new());
+        }
+        let ir = self.ir;
+        let Some(layout) = NativeTableLayout::get() else {
+            return Ok(Vec::new());
+        };
+        let mut bool_bindings: Vec<u32> = Vec::new();
+        for inst in &ir.body {
+            match inst.op {
+                TraceOp::ArraySet {
+                    binding,
+                    key,
+                    value,
+                    ..
+                } => {
+                    let ty = self.ty(value);
+                    if plan.key(binding, key).is_none() || tag_of(ty).is_none() {
+                        return Ok(Vec::new());
+                    }
+                    if ty == TraceType::Boolean && !bool_bindings.contains(&binding) {
+                        bool_bindings.push(binding);
+                    }
+                }
+                TraceOp::SelfCall { .. }
+                | TraceOp::CallHelper { .. }
+                | TraceOp::FieldStore { .. }
+                | TraceOp::ArrayStore { .. } => return Ok(Vec::new()),
+                _ => {}
+            }
+        }
+        if bool_bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut proven_fill = Vec::new();
+        for binding in bool_bindings {
+            let Some((header, _)) = self.header_binding(binding) else {
+                continue;
+            };
+            let words = self.words_of(binding)?;
+            let hdr = self.words_of(u32::try_from(header).expect("few bindings"))?;
+            if words.base == NONE || words.len == NONE || hdr.base == NONE || hdr.len == NONE {
+                continue;
+            }
+            // Check whether every proven ArraySet on this binding shares a
+            // single unshifted induction, and collect its min/max displacement.
+            let mut single: Option<(usize, bool, i64, i64)> = None;
+            let mut single_ok = true;
+            for inst in &ir.body {
+                let TraceOp::ArraySet {
+                    binding: b, key, ..
+                } = inst.op
+                else {
+                    continue;
+                };
+                if b != binding {
+                    continue;
+                }
+                let Some(proven) = plan.key(binding, key) else {
+                    single_ok = false;
+                    break;
+                };
+                if proven.shift.is_some() {
+                    single_ok = false;
+                    break;
+                }
+                let Some(disp) = (proven.offset - 1)
+                    .checked_mul(16)
+                    .filter(|disp| i32::try_from(*disp).is_ok())
+                else {
+                    single_ok = false;
+                    break;
+                };
+                let upward = plan.inductions[proven.induction].upward;
+                match single {
+                    None => single = Some((proven.induction, upward, disp, disp)),
+                    Some((ind, up, lo, hi)) if ind == proven.induction => {
+                        single = Some((ind, up, lo.min(disp), hi.max(disp)));
+                    }
+                    Some(_) => {
+                        single_ok = false;
+                        break;
+                    }
+                }
+            }
+            let (zero, one) = (self.iconst(0), self.iconst(1));
+            self.prove(Cc::Ne, hdr.len, zero, entry);
+            let border = self.load_at(Ty::I64, hdr.base, Off::K(0), i64::from(layout.border));
+            if single_ok
+                && let Some((ind, upward, min_disp, max_disp)) = single
+                && let Some(&(_, copy_start)) = shadows.iter().find(|(i, _)| *i == ind)
+            {
+                let at_end = self.f.select(Cc::Uge, border, words.len, one, zero);
+                let four = self.iconst(4);
+                let border16 = self.f.bin(Op::Shl, border, four);
+                let outside = if upward {
+                    let start_min = if min_disp == 0 {
+                        copy_start
+                    } else {
+                        let d = self.iconst(min_disp);
+                        self.f.bin(Op::Add, copy_start, d)
+                    };
+                    self.f.select(Cc::Lt, border16, start_min, one, zero)
+                } else {
+                    let start_max = if max_disp == 0 {
+                        copy_start
+                    } else {
+                        let d = self.iconst(max_disp);
+                        self.f.bin(Op::Add, copy_start, d)
+                    };
+                    self.f.select(Cc::Gt, border16, start_max, one, zero)
+                };
+                let safe = self.f.bin(Op::Or, at_end, outside);
+                self.prove(Cc::Ne, safe, zero, entry);
+            } else {
+                self.prove(Cc::Uge, border, words.len, entry);
+            }
+            proven_fill.push(binding);
+        }
+        Ok(proven_fill)
+    }
+
+    /// Whether the root trace holds a [`BindingKind::Length`] binding on the
+    /// same table register as `binding`.
+    fn has_length_binding(&self, binding: u32) -> bool {
+        let bindings = &self.members[0].ir.bindings;
+        let register = bindings[binding as usize].register;
+        bindings
+            .iter()
+            .any(|b| b.register == register && matches!(b.kind, BindingKind::Length { .. }))
+    }
+
+    /// Slow path for [`Self::set_proven`] when `tag != wanted` on a binding
+    /// without a pre-proven fast fill: checks once whether the slot can be
+    /// filled in place (solid table, non-reference tag, either not at the
+    /// border or filling a border nil slot whose successor is still nil inside
+    /// the array with no held `Length` binding), and otherwise falls back to a
+    /// single [`Self::rest_checked`].
+    #[allow(clippy::too_many_arguments, reason = "fields of the proven set")]
+    fn set_proven_slow(
+        &mut self,
+        rest: Rest,
+        (header, layout, words, address): (usize, NativeTableLayout, Words, Val),
+        off: Off,
+        (scaled, disp): (Val, i64),
+        tag: Val,
+    ) -> Res<()> {
+        let (zero, one) = (self.iconst(0), self.iconst(1));
+        let string = self.iconst(i64::from(NATIVE_VALUE_TAG_STRING));
+        let at = self.header_word_at(header, mem::offset_of!(TraceInputSlot, tag));
+        let flags = self.load_at(Ty::I64, self.inputs, Off::K(0), at);
+        let border = self.load_at(Ty::I64, address, Off::K(0), i64::from(layout.border));
+        let four = self.iconst(4);
+        let border16 = self.f.bin(Op::Shl, border, four);
+        let slot = if disp == 0 {
+            scaled
+        } else {
+            let disp = self.iconst(disp);
+            self.f.bin(Op::Add, scaled, disp)
+        };
+        let open_plain = self.f.begin_if(Cc::Ult, tag, string);
+        let open_solid = self.f.begin_if(Cc::Ne, flags, zero);
+        let open_border = self.f.begin_if(Cc::Eq, slot, border16);
+        let advanced = if !self.has_length_binding(rest.binding) {
+            let next_border = self.f.bin(Op::Add, border, one);
+            let open_in = self.f.begin_if(Cc::Ult, next_border, words.len);
+            let next_tag = self.load8(words.base, off, 16);
+            let open_nil = self.f.begin_if(Cc::Eq, next_tag, zero);
+            self.store_at(
+                address,
+                Off::K(0),
+                i64::from(layout.border),
+                next_border,
+            );
+            let ok = self.f.end_if(open_nil, &[(one, zero)]);
+            self.f.end_if(open_in, &[(ok, zero)])
+        } else {
+            zero
+        };
+        let done = self.f.end_if(open_border, &[(advanced, one)]);
+        let done = self.f.end_if(open_solid, &[(done, zero)]);
+        let done = self.f.end_if(open_plain, &[(done, zero)]);
+        self.rest_checked(rest, Cc::Eq, done, zero, Some(slot))?;
+        Ok(())
+    }
+
+    /// `ArraySet` in the fast version of the root's loop, with a key the
+    /// range plan proved: the slot at `off` is inside the array, whose words
+    /// the loop holds.
     fn set_proven(
         &mut self,
         binding: u32,
@@ -331,40 +530,43 @@ impl Lowerer<'_, '_> {
         if words.base == NONE || address == NONE {
             return self.reject("proven ArraySet without the words of its table");
         }
+        let proven_fill = self
+            .fast
+            .as_ref()
+            .is_some_and(|fast| fast.proven_fill.contains(&binding));
         self.guard_target(guard)?;
-        let zero = self.iconst(0);
-        // The tag is read again where the slot holds another type, so the
-        // compare the loop always runs reads it from memory.
+        // Keep the initial `Load8` single-use so the backend folds it into an
+        // immediate byte compare (`cmp byte [base + off], imm`).
         let tag = self.load8(words.base, off, 0);
         let wanted = self.iconst(wanted);
-        let open = self.f.begin_if(Cc::Ne, tag, wanted);
-        let tag = self.load8(words.base, off, 0);
-        let string = self.iconst(i64::from(NATIVE_VALUE_TAG_STRING));
-        // The flags as the VM last wrote them, not as the loop found them.
-        let at = self.header_word_at(header, mem::offset_of!(TraceInputSlot, tag));
-        let flags = self.load_at(Ty::I64, self.inputs, Off::K(0), at);
-        // The slot after the border is the one whose zero-based index is the
-        // border.
-        let border = self.load_at(Ty::I64, address, Off::K(0), i64::from(layout.border));
-        let four = self.iconst(4);
-        let border = self.f.bin(Op::Shl, border, four);
-        let slot = if disp == 0 {
-            scaled
+        if proven_fill {
+            let string = self.iconst(i64::from(NATIVE_VALUE_TAG_STRING));
+            let open = self.f.begin_if(Cc::Uge, tag, string);
+            let tag = self.load8(words.base, off, 0);
+            let slot = if disp == 0 {
+                scaled
+            } else {
+                let disp = self.iconst(disp);
+                self.f.bin(Op::Add, scaled, disp)
+            };
+            self.rest_checked(rest, Cc::Uge, tag, string, Some(slot))?;
+            self.f.end_if(open, &[]);
+            self.store8(words.base, off, 0, wanted);
+            self.payload_access(ty, words.base, off, Some(stored))?;
         } else {
-            let disp = self.iconst(disp);
-            self.f.bin(Op::Add, scaled, disp)
-        };
-        // Three compares the fill passes without a branch taken. After a
-        // store of the VM the ones that follow see the flags and the border
-        // of before, and at worst hand it the same store again.
-        self.rest_checked(rest, Cc::Uge, tag, string, Some(slot))?;
-        self.rest_checked(rest, Cc::Eq, flags, zero, Some(slot))?;
-        self.rest_checked(rest, Cc::Eq, slot, border, Some(slot))?;
-        // After the VM's store the slot holds the tag and the value already,
-        // and takes the same tag and payload again.
-        self.store8(words.base, off, 0, wanted);
-        self.f.end_if(open, &[]);
-        self.payload_access(ty, words.base, off, Some(stored))?;
+            let open = self.f.begin_if(Cc::Ne, tag, wanted);
+            let tag = self.load8(words.base, off, 0);
+            self.set_proven_slow(
+                rest,
+                (header, layout, words, address),
+                off,
+                (scaled, disp),
+                tag,
+            )?;
+            self.store8(words.base, off, 0, wanted);
+            self.f.end_if(open, &[]);
+            self.payload_access(ty, words.base, off, Some(stored))?;
+        }
         // Other slots of the array changed their type.
         self.forget_words();
         Ok(())

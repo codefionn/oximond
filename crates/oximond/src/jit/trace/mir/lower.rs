@@ -573,6 +573,10 @@ struct FastLoop {
     /// proved `length < fuel`, so the poll exit is unreachable and fuel is
     /// derived from the copy for exit stubs only.
     open_no_poll: bool,
+    /// Bindings whose proven boolean `ArraySet`s were proved solid with their
+    /// border outside the loop's slot range in [`Lowerer::range_checks`], so
+    /// any non-reference slot (`tag < STRING`) can be overwritten in place.
+    proven_fill: Vec<u32>,
     /// The loop's header is lowered: accesses with proven keys skip their
     /// bounds checks.
     active: bool,
@@ -606,6 +610,9 @@ struct Limit {
 struct Fold {
     induction: usize,
     upward: bool,
+    /// The bound guard stands at the top of the body on the current value
+    /// (`while i <= limit`), rather than at the bottom on the stepped value.
+    tests_first: bool,
     /// The bound guard the loop's end stands for.
     guard: GuardId,
     condition: ValueId,
@@ -821,8 +828,8 @@ fn fold_candidate_of(
     ir: &TraceIr,
     plan: &RangePlan,
     args: &[ValueId],
-) -> Option<(usize, ValueId, bool, GuardId)> {
-    let mut found: Vec<(usize, usize, ValueId, bool, GuardId, bool)> = Vec::new();
+) -> Option<(usize, ValueId, bool, GuardId, bool)> {
+    let mut found: Vec<(usize, usize, ValueId, bool, GuardId, bool, bool)> = Vec::new();
     for (at, instruction) in ir.body.iter().enumerate() {
         let TraceOp::GuardBranch {
             condition,
@@ -835,9 +842,7 @@ fn fold_candidate_of(
         let Some(compare) = defining_op(ir, condition) else {
             continue;
         };
-        // A guard on the value the iteration starts with stays where it is:
-        // its exit reads that iteration's values.
-        let Some((index, next, true)) = bound_compare(ir, plan, args, compare) else {
+        let Some((index, next, on_next)) = bound_compare(ir, plan, args, compare) else {
             continue;
         };
         let TraceOp::Compare {
@@ -848,18 +853,29 @@ fn fold_candidate_of(
         };
         let (below, ..) =
             limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
-        found.push((index, at, condition, expected, guard, below));
+        found.push((index, at, condition, expected, guard, below, !on_next));
     }
     (0..plan.inductions.len()).find_map(|index| {
         let mut guards = found.iter().filter(|entry| entry.0 == index);
-        let &(_, at, condition, expected, guard, below) = guards.next()?;
+        let &(_, at, condition, expected, guard, below, tests_first) = guards.next()?;
         if guards.next().is_some() || below != plan.inductions[index].upward {
             return None;
         }
-        ir.body[at + 1..]
-            .iter()
-            .all(|instruction| computes_only(&instruction.op))
-            .then_some((index, condition, expected, guard))
+        let ok = if tests_first {
+            // A top-of-body guard folds when nothing before it has effects or
+            // defines values other than the compare itself and constants, so
+            // checking it once on entry and then at the back edge preserves
+            // every exit snapshot and guard order.
+            ir.body[..at].iter().all(|instruction| {
+                instruction.result == Some(condition)
+                    || matches!(instruction.op, TraceOp::Constant(_))
+            })
+        } else {
+            ir.body[at + 1..]
+                .iter()
+                .all(|instruction| computes_only(&instruction.op))
+        };
+        ok.then_some((index, condition, expected, guard, tests_first))
     })
 }
 
@@ -1458,7 +1474,7 @@ impl<'a> Lowerer<'a, '_> {
         // is no use inside the loop.
         let folded = self
             .fold_candidate(plan, args)
-            .map(|(index, _, _, guard)| (guard.index(), &plan.inductions[index]));
+            .map(|(index, _, _, guard, _)| (guard.index(), &plan.inductions[index]));
         let mut seed = Vec::new();
         for &(guard, _) in &self.members[0].attached {
             if let Some(info) = ir.guards.get(guard) {
@@ -3684,15 +3700,35 @@ impl<'a> Lowerer<'a, '_> {
             self.prove(Cc::Lt, len, self.fuel, entry);
         }
         let limits = self.bound_limits(&plan, &steps, args, entry)?;
-        let fold = folding.map(|(induction, condition, expected, guard)| Fold {
+        let fold = folding.map(|(induction, condition, expected, guard, tests_first)| Fold {
             induction,
             upward: plan.inductions[induction].upward,
+            tests_first,
             guard,
             condition,
             expected,
             range_end: NONE,
             end: NONE,
         });
+        if let Some(fold) = fold
+            && fold.tests_first
+        {
+            let Some(limit) = limits
+                .iter()
+                .find(|limit| limit.condition == fold.condition && limit.expected == fold.expected)
+            else {
+                return self.reject("folded tests_first loop without its limit");
+            };
+            let copy_start = shadows
+                .iter()
+                .find(|(index, _)| *index == fold.induction)
+                .map(|(_, copy)| *copy)
+                .expect("folded induction has a copy");
+            // If iteration 0 already fails the top-of-body bound, run the
+            // guarded loop so it leaves through the bound guard directly.
+            self.prove(limit.cc, copy_start, limit.at_start, entry);
+        }
+        let proven_fill = self.prove_fast_fills(&plan, &shadows, entry)?;
         Ok(FastLoop {
             plan,
             shadows,
@@ -3707,6 +3743,7 @@ impl<'a> Lowerer<'a, '_> {
                 .into_iter()
                 .map(|(shift, _, integer)| (shift, integer))
                 .collect(),
+            proven_fill,
             active: false,
             scaled: Vec::new(),
             stepped: Vec::new(),
@@ -3837,7 +3874,7 @@ impl<'a> Lowerer<'a, '_> {
         &self,
         plan: &RangePlan,
         args: &[ValueId],
-    ) -> Option<(usize, ValueId, bool, GuardId)> {
+    ) -> Option<(usize, ValueId, bool, GuardId, bool)> {
         if self.counted || self.member != 0 {
             return None;
         }
@@ -3999,12 +4036,26 @@ impl<'a> Lowerer<'a, '_> {
         let Some(fold) = self.fast.as_ref().and_then(|fast| fast.fold) else {
             return Ok(());
         };
-        if fold.range_end == NONE {
-            return Ok(());
-        }
+        let limit_end = if fold.tests_first {
+            self.fast
+                .as_ref()
+                .expect("checked above")
+                .limits
+                .iter()
+                .find(|limit| limit.condition == fold.condition && limit.expected == fold.expected)
+                .map_or(NONE, |limit| limit.at_start)
+        } else {
+            NONE
+        };
+        let bound = match (fold.range_end, limit_end) {
+            (NONE, NONE) => return Ok(()),
+            (a, NONE) => a,
+            (NONE, b) => b,
+            (a, b) => self.nearer(fold.upward, a, b),
+        };
         let (_, copy) = self.copy_of(fold.induction);
         let out = if fold.upward { Cc::Gt } else { Cc::Lt };
-        let open = self.f.begin_if(out, copy, fold.range_end);
+        let open = self.f.begin_if(out, copy, bound);
         let snap = self.transfer_snapshot(args, false, self.fuel)?;
         let (zero, one) = (self.iconst(0), self.iconst(1));
         let mut inst = Inst::new(Op::Guard, Ty::I64);
@@ -4221,31 +4272,69 @@ impl<'a> Lowerer<'a, '_> {
                 self.derive_fuel(fuel_start, copy_start, stepped, induction, false)
             }
         };
-        let before = self.f.bin(Op::Add, remaining, one);
-        self.fuel = before;
-        let condition = fold.condition.index();
-        let failed = self.iconst(i64::from(!fold.expected));
-        let passed = self.s.vals[condition];
-        self.s.vals[condition] = failed;
-        let guarded = self.guard_cc(limit.cc, stepped, limit.at_next, fold.guard);
-        self.s.vals[condition] = passed;
-        guarded?;
-        self.fuel = remaining;
-        let snap = self.fill_exit(poll)?;
-        let mut inst = Inst::new(Op::Guard, Ty::I64);
-        inst.cc = Cc::Gt;
-        inst.a = remaining;
-        inst.b = zero;
-        inst.c = snap;
-        self.f.push(inst);
-        let snap = self.transfer_snapshot(args, true, remaining)?;
-        let mut inst = Inst::new(Op::Guard, Ty::I64);
-        inst.cc = Cc::Eq;
-        inst.a = zero;
-        inst.b = one;
-        inst.c = snap;
-        inst.d = 0;
-        self.f.push(inst);
+        if fold.tests_first {
+            // In a top-of-body guard (`while i <= limit`), the poll at the end
+            // of the completed iteration runs before the next iteration's bound
+            // guard, and the bound guard sees the next iteration's loop
+            // parameters and remaining fuel.
+            self.fuel = remaining;
+            let snap = self.fill_exit(poll)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Gt;
+            inst.a = remaining;
+            inst.b = zero;
+            inst.c = snap;
+            self.f.push(inst);
+            let mut param_nexts = Vec::with_capacity(ir.loop_params.len());
+            for (index, param) in ir.loop_params.iter().enumerate() {
+                param_nexts.push((param.value.index(), self.get(args[index])?));
+            }
+            for &(idx, next_val) in &param_nexts {
+                saved.push((idx, self.s.vals[idx]));
+                self.s.vals[idx] = next_val;
+            }
+            let condition = fold.condition.index();
+            let failed = self.iconst(i64::from(!fold.expected));
+            let passed = self.s.vals[condition];
+            self.s.vals[condition] = failed;
+            let guarded = self.guard_cc(limit.cc, stepped, limit.at_next, fold.guard);
+            self.s.vals[condition] = passed;
+            guarded?;
+            let snap = self.transfer_snapshot(args, true, remaining)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Eq;
+            inst.a = zero;
+            inst.b = one;
+            inst.c = snap;
+            inst.d = 0;
+            self.f.push(inst);
+        } else {
+            let before = self.f.bin(Op::Add, remaining, one);
+            self.fuel = before;
+            let condition = fold.condition.index();
+            let failed = self.iconst(i64::from(!fold.expected));
+            let passed = self.s.vals[condition];
+            self.s.vals[condition] = failed;
+            let guarded = self.guard_cc(limit.cc, stepped, limit.at_next, fold.guard);
+            self.s.vals[condition] = passed;
+            guarded?;
+            self.fuel = remaining;
+            let snap = self.fill_exit(poll)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Gt;
+            inst.a = remaining;
+            inst.b = zero;
+            inst.c = snap;
+            self.f.push(inst);
+            let snap = self.transfer_snapshot(args, true, remaining)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Eq;
+            inst.a = zero;
+            inst.b = one;
+            inst.c = snap;
+            inst.d = 0;
+            self.f.push(inst);
+        }
         self.f.end_if(open, &[]);
         for (index, val) in saved.into_iter().rev() {
             self.s.vals[index] = val;

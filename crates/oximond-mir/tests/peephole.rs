@@ -351,6 +351,45 @@ fn a_guard_on_a_byte_load_compares_in_memory_only_when_nothing_else_reads_it() {
     }
 }
 
+#[test]
+fn unsigned_byte_compares_fuse_in_memory() {
+    for cc in [Cc::Ult, Cc::Ule, Cc::Ugt, Cc::Uge] {
+        let mut f = Func::new();
+        let (inputs, control) = f.entry();
+        let base = f.load(Ty::I64, inputs, NONE, 1, 8);
+        let n = f.load(Ty::I64, inputs, NONE, 1, 24);
+        let fuel = f.load(Ty::I64, control, NONE, 1, 0);
+        let zero = f.iconst(0);
+        let one = f.iconst(1);
+        let first = f.header(&[zero, zero, fuel]);
+        let (i, sum, fuel) = (first, first + 1, first + 2);
+        let tag = load8(&mut f, base, i, 8, 0);
+        let limit = f.iconst(4);
+        let open = f.begin_if(cc, tag, limit);
+        let inc = f.bin(Op::Add, sum, one);
+        let sum2 = f.end_if(open, &[(inc, sum)]);
+        let i2 = f.bin(Op::Add, i, one);
+        let fuel2 = f.bin(Op::Sub, fuel, one);
+        f.guard(
+            Cc::Lt,
+            i2,
+            n,
+            &[(i2, 0), (sum2, 1), (fuel2, CONTROL_SLOT)],
+        );
+        f.guard(
+            Cc::Gt,
+            fuel2,
+            zero,
+            &[(i2, 0), (sum2, 1), (fuel2, CONTROL_SLOT)],
+        );
+        f.back(&[i2, sum2, fuel2]);
+        let data: Vec<u64> = vec![0, 1, 3, 4, 5, 127, 128, 255, 0x900 + 2, 0x900 + 200];
+        let kinds = [Input::DataPtr, Input::Int(data.len() as i64)];
+        let st = check(&f, &kinds, 100, &data, "unsigned byte if");
+        assert_eq!(st.byte_guards, 1, "{cc:?}: {st:?}");
+    }
+}
+
 /// `c = a + b` where `a` and `b` are both read after the sum, with enough
 /// other live values that the registers run out for the larger `extra`.
 #[test]
