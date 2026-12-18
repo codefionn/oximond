@@ -325,7 +325,10 @@ fn class_of(ty: Ty) -> Class {
 }
 
 fn is_binary(op: Op) -> bool {
-    matches!(op, Op::FAdd | Op::FSub | Op::FMul | Op::FDiv)
+    matches!(
+        op,
+        Op::Add | Op::Sub | Op::SDiv | Op::FAdd | Op::FSub | Op::FMul | Op::FDiv
+    )
 }
 
 impl<T: Target> Compiler<T> {

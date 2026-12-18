@@ -564,6 +564,15 @@ struct FastLoop {
     stepped: Vec<Val>,
     /// The loop closes on one compare, see [`Fold`].
     fold: Option<Fold>,
+    /// When the fast loop derives its fuel from the folded induction's
+    /// scaled copy instead of carrying and decrementing fuel per iteration:
+    /// the fuel and the copy at the start of the run, the induction index,
+    /// and its place in `shadows`.
+    derived_fuel: Option<(Val, Val, usize, usize)>,
+    /// True when the loop is an open-induction loop whose `range_checks`
+    /// proved `length < fuel`, so the poll exit is unreachable and fuel is
+    /// derived from the copy for exit stubs only.
+    open_no_poll: bool,
     /// The loop's header is lowered: accesses with proven keys skip their
     /// bounds checks.
     active: bool,
@@ -804,6 +813,54 @@ fn bound_compare(
                 && left != right)
                 .then_some((index, held, induction.tested.is_none()))
         })
+}
+
+/// The induction the fast loop can close on, with the guard that holds it to
+/// its bound: see [`Lowerer::fold_candidate`].
+fn fold_candidate_of(
+    ir: &TraceIr,
+    plan: &RangePlan,
+    args: &[ValueId],
+) -> Option<(usize, ValueId, bool, GuardId)> {
+    let mut found: Vec<(usize, usize, ValueId, bool, GuardId, bool)> = Vec::new();
+    for (at, instruction) in ir.body.iter().enumerate() {
+        let TraceOp::GuardBranch {
+            condition,
+            expected,
+            guard,
+        } = instruction.op
+        else {
+            continue;
+        };
+        let Some(compare) = defining_op(ir, condition) else {
+            continue;
+        };
+        // A guard on the value the iteration starts with stays where it is:
+        // its exit reads that iteration's values.
+        let Some((index, next, true)) = bound_compare(ir, plan, args, compare) else {
+            continue;
+        };
+        let TraceOp::Compare {
+            comparison, left, ..
+        } = compare
+        else {
+            continue;
+        };
+        let (below, ..) =
+            limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
+        found.push((index, at, condition, expected, guard, below));
+    }
+    (0..plan.inductions.len()).find_map(|index| {
+        let mut guards = found.iter().filter(|entry| entry.0 == index);
+        let &(_, at, condition, expected, guard, below) = guards.next()?;
+        if guards.next().is_some() || below != plan.inductions[index].upward {
+            return None;
+        }
+        ir.body[at + 1..]
+            .iter()
+            .all(|instruction| computes_only(&instruction.op))
+            .then_some((index, condition, expected, guard))
+    })
 }
 
 fn class(ty: TraceType) -> Option<Ty> {
@@ -1084,6 +1141,11 @@ impl<'a> Lowerer<'a, '_> {
         // `Join`, below which the array words are read again and the plan is
         // checked against them, and never straight to the fast loop.
         let resizes = resizes_beside_sets(root);
+        let has_preheader_calls = preheader_calls(root);
+        let has_moves_words = root.preheader.iter().chain(&root.body).any(|instruction| {
+            Self::moves_words(&instruction.op)
+                && !matches!(instruction.op, TraceOp::ArraySet { .. })
+        });
         let range = (tier != OptimizationTier::Baseline
             && options.opt_flags.contains(TracingOptFlags::RANGE_PROOFS)
             && !function_tree
@@ -1103,25 +1165,32 @@ impl<'a> Lowerer<'a, '_> {
                         sets: true,
                         tests_first: true,
                         open: true,
+                        keyless: !root.counted && !has_moves_words && !has_preheader_calls,
                     },
                 )
             })
             .flatten()
-            .filter(|plan| versioning_pays(plan, tree_size));
-        if range.is_some() {
+            .filter(|plan| {
+                versioning_pays(plan, tree_size)
+                    && (!plan.keys.is_empty()
+                        || (!root.counted
+                            && !has_moves_words
+                            && !has_preheader_calls
+                            && matches!(&root.terminator, TraceTerminator::LoopBack { args } if fold_candidate_of(root, plan, args).is_some())))
+            });
+        if let Some(plan) = range.as_ref() {
             // A range-proven loop whose preheader calls into the VM is one
-            // this backend has not been shown to run like Cranelift's yet.
-            if preheader_calls(root) {
+            // this backend has not been shown to run like Cranelift's yet;
+            // a keyless plan makes no assumptions about arrays and runs after
+            // the preheader unchanged.
+            if !plan.keys.is_empty() && has_preheader_calls {
                 return Err(Reject::new(
                     "range-proven loop whose preheader calls into the VM",
                 ));
             }
             // The sets of the body are proven: the fast loop stores them in
             // place, and the guarded loop reads the words again after each.
-            if root.preheader.iter().chain(&root.body).any(|instruction| {
-                Self::moves_words(&instruction.op)
-                    && !matches!(instruction.op, TraceOp::ArraySet { .. })
-            }) {
+            if has_moves_words {
                 return Err(Reject::new(
                     "range-proven loop in a tree with a call that moves array words",
                 ));
@@ -1409,14 +1478,17 @@ impl<'a> Lowerer<'a, '_> {
                 });
             }
         }
-        // An integer induction is dropped only where a range check holds
-        // its start inside an array, so the copy is its value times 16.
+        // An integer induction is dropped where a range check (or a keyless
+        // plan's entry bound check) holds its start inside `[-2^40, 2^40]`,
+        // so the copy is its value times 16.
         let mut dropped: Vec<bool> = plan
             .inductions
             .iter()
             .enumerate()
             .map(|(index, induction)| {
-                induction.float || plan.checks.iter().any(|check| check.induction == index)
+                induction.float
+                    || plan.checks.is_empty()
+                    || plan.checks.iter().any(|check| check.induction == index)
             })
             .collect();
         let mut hot = mem::take(&mut self.s.hot);
@@ -1679,6 +1751,18 @@ impl<'a> Lowerer<'a, '_> {
         let made = self.f.select_any(cmp.cc, cmp.a, cmp.b, one, zero);
         self.s.vals[index] = made;
         Ok(made)
+    }
+
+    /// The MIR value of an invariant `value` read by the range checks before
+    /// the loop body runs: a constant defined in the body is materialized
+    /// directly rather than waiting for the body to define it.
+    fn range_val(&mut self, value: ValueId) -> Res<Val> {
+        if self.s.vals[value.index()] == NONE
+            && let Some(TraceOp::Constant(scalar)) = defining_op(self.ir, value)
+        {
+            return self.scalar(*scalar);
+        }
+        self.get(value)
     }
 
     fn set(&mut self, result: Option<ValueId>, val: Val) {
@@ -2977,19 +3061,46 @@ impl<'a> Lowerer<'a, '_> {
         }
         let carried = starts.len() as Val;
         self.fold_end()?;
-        starts.push(self.fuel);
-        if self.counted {
-            starts.push(self.budget);
+        let derived_fuel = if self.member == 0
+            && !self.counted
+            && let Some(fast) = self.fast.as_ref()
+        {
+            if let Some(fold) = fast.fold
+                && !self.has_inner_side(Some(fold.guard))
+            {
+                let (at, copy_start) = self.copy_of(fold.induction);
+                Some((self.fuel, copy_start, fold.induction, at))
+            } else if fast.open_no_poll {
+                let (at, copy_start) = self.copy_of(0);
+                Some((self.fuel, copy_start, 0, at))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(fast) = self.fast.as_mut() {
+            fast.derived_fuel = derived_fuel;
         }
-        // The fast version carries the integer copies of its float
-        // inductions after the fuel (and the budget).
+        if derived_fuel.is_none() {
+            starts.push(self.fuel);
+            if self.counted {
+                starts.push(self.budget);
+            }
+        }
+        // The fast version carries the integer copies of its inductions
+        // after the fuel (and the budget).
         if let Some(fast) = &self.fast {
             starts.extend(fast.shadows.iter().map(|(_, copy)| *copy));
         }
         let first = self.f.header(&starts);
         self.s.list = starts;
-        self.fuel = first + carried;
-        let after = self.after_fuel();
+        let after = if derived_fuel.is_some() {
+            first + carried
+        } else {
+            self.fuel = first + carried;
+            self.after_fuel()
+        };
         if let Some(fast) = self.fast.as_mut() {
             for (at, (_, copy)) in fast.shadows.iter_mut().enumerate() {
                 *copy = after + at as Val;
@@ -2998,6 +3109,10 @@ impl<'a> Lowerer<'a, '_> {
             fast.scaled.clear();
             fast.stepped.clear();
             fast.stepped.resize(fast.shadows.len(), NONE);
+        }
+        if let Some((fuel_start, copy_start, induction, at)) = derived_fuel {
+            let copy_now = self.fast.as_ref().expect("checked").shadows[at].1;
+            self.fuel = self.derive_fuel(fuel_start, copy_start, copy_now, induction, true);
         }
         let mut k = 0;
         for (index, (param, arg)) in ir.loop_params.iter().zip(args).enumerate() {
@@ -3061,6 +3176,17 @@ impl<'a> Lowerer<'a, '_> {
             let closed = self.close_folded(args, poll, &mut next, &copies);
             self.s.list = next;
             return closed;
+        }
+        if self.member == 0
+            && self
+                .fast
+                .as_ref()
+                .is_some_and(|fast| fast.open_no_poll && fast.derived_fuel.is_some())
+        {
+            next.extend(copies);
+            self.f.back(&next);
+            self.s.list = next;
+            return Ok(());
         }
         // One unit of fuel per iteration; the poll exit when it is gone.
         let one = self.iconst(1);
@@ -3327,7 +3453,7 @@ impl<'a> Lowerer<'a, '_> {
                 continue;
             }
             let float = plan.inductions[check.induction].float;
-            let mut value = self.get(shift.value)?;
+            let mut value = self.range_val(shift.value)?;
             if shift.negated {
                 value = negate(self, float, value);
             }
@@ -3387,7 +3513,7 @@ impl<'a> Lowerer<'a, '_> {
             // An open induction has no bound: its loads compare their keys
             // with the length (`Self::proven_off`).
             if let Some(bound) = induction.bound.filter(|_| !folded) {
-                let bound = self.get(bound)?;
+                let bound = self.range_val(bound)?;
                 if induction.upward {
                     within(self, bound, None, Some(last));
                 } else {
@@ -3424,7 +3550,7 @@ impl<'a> Lowerer<'a, '_> {
             } else {
                 (-MAX_RANGE_TERM, -1)
             };
-            let step = self.get(value)?;
+            let step = self.range_val(value)?;
             let whole = if float {
                 let whole = integral(self, step);
                 between(self, whole, low, high);
@@ -3469,13 +3595,28 @@ impl<'a> Lowerer<'a, '_> {
         let mut shadows = Vec::new();
         for (index, induction) in plan.inductions.iter().enumerate() {
             let start = self.get(ir.loop_params[induction.root].value)?;
+            let has_checks = plan.checks.iter().any(|check| check.induction == index);
             if !induction.float {
-                // An integer start was held to its arrays above.
+                if !has_checks {
+                    #[allow(clippy::cast_possible_truncation, reason = "2^40")]
+                    let most = MAX_INTEGER_BOUND as i64;
+                    let low = self.iconst(-most);
+                    let high = self.iconst(most);
+                    within(self, start, Some(low), Some(high));
+                }
+                // An integer start was held to its arrays (or `[-2^40, 2^40]`) above.
                 let four = self.iconst(4);
                 shadows.push((index, self.f.bin(Op::Shl, start, four)));
                 continue;
             }
             let whole = integral(self, start);
+            if !has_checks {
+                #[allow(clippy::cast_possible_truncation, reason = "2^40")]
+                let most = MAX_INTEGER_BOUND as i64;
+                let low = self.iconst(-most);
+                let high = self.iconst(most);
+                within(self, whole, Some(low), Some(high));
+            }
             // The start inside `[first, last]` of each array it indexes with
             // no shift (the shifted ones were compared as floats above).
             for check in &plan.checks {
@@ -3522,6 +3663,26 @@ impl<'a> Lowerer<'a, '_> {
             };
             open_ends.push((key.binding, key.offset, end));
         }
+        // For a single open induction with a constant power-of-two step and no
+        // side exits in the body: if `length < fuel`, the open-end guard exits
+        // before fuel can run out, so the fast loop drops its poll check and
+        // derives fuel from the scaled copy in exit stubs only.
+        let open_no_poll = self.member == 0
+            && !self.counted
+            && folding.is_none()
+            && plan.inductions.len() == 1
+            && plan.inductions[0].bound.is_none()
+            && matches!(
+                plan.inductions[0].step,
+                RangeStep::Constant(step) if step > 0 && step.unsigned_abs().is_power_of_two()
+            )
+            && !self.has_inner_side(None)
+            && !open_ends.is_empty();
+        if open_no_poll {
+            let binding = open_ends[0].0;
+            let len = self.words_of(binding)?.len;
+            self.prove(Cc::Lt, len, self.fuel, entry);
+        }
         let limits = self.bound_limits(&plan, &steps, args, entry)?;
         let fold = folding.map(|(induction, condition, expected, guard)| Fold {
             induction,
@@ -3539,6 +3700,8 @@ impl<'a> Lowerer<'a, '_> {
             open_ends,
             dropped,
             fold,
+            derived_fuel: None,
+            open_no_poll,
             steps,
             shifts: shifts
                 .into_iter()
@@ -3604,7 +3767,7 @@ impl<'a> Lowerer<'a, '_> {
             let Some(bound) = induction.bound else {
                 continue;
             };
-            let bound = self.get(bound)?;
+            let bound = self.range_val(bound)?;
             if !held[index] {
                 held[index] = true;
                 if induction.float {
@@ -3675,49 +3838,60 @@ impl<'a> Lowerer<'a, '_> {
         plan: &RangePlan,
         args: &[ValueId],
     ) -> Option<(usize, ValueId, bool, GuardId)> {
-        let ir = self.ir;
         if self.counted || self.member != 0 {
             return None;
         }
-        let mut found: Vec<(usize, usize, ValueId, bool, GuardId, bool)> = Vec::new();
-        for (at, instruction) in ir.body.iter().enumerate() {
-            let TraceOp::GuardBranch {
-                condition,
-                expected,
-                guard,
-            } = instruction.op
-            else {
-                continue;
-            };
-            let Some(compare) = defining_op(ir, condition) else {
-                continue;
-            };
-            // A guard on the value the iteration starts with stays where it
-            // is: its exit reads that iteration's values.
-            let Some((index, next, true)) = bound_compare(ir, plan, args, compare) else {
-                continue;
-            };
-            let TraceOp::Compare {
-                comparison, left, ..
-            } = compare
-            else {
-                continue;
-            };
-            let (below, ..) =
-                limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
-            found.push((index, at, condition, expected, guard, below));
-        }
-        (0..plan.inductions.len()).find_map(|index| {
-            let mut guards = found.iter().filter(|entry| entry.0 == index);
-            let &(_, at, condition, expected, guard, below) = guards.next()?;
-            if guards.next().is_some() || below != plan.inductions[index].upward {
-                return None;
-            }
-            ir.body[at + 1..]
-                .iter()
-                .all(|instruction| computes_only(&instruction.op))
-                .then_some((index, condition, expected, guard))
+        fold_candidate_of(self.ir, plan, args)
+    }
+
+    /// Whether any guard of the root's body other than `skip` enters a side
+    /// trace.
+    fn has_inner_side(&self, skip: Option<GuardId>) -> bool {
+        let ir = self.members[0].ir;
+        self.members[0].attached.iter().any(|&(guard, _)| {
+            skip.is_none_or(|skip| guard != skip.index())
+                && ir
+                    .body
+                    .iter()
+                    .any(|instruction| instruction.op.guard().is_some_and(|id| id.index() == guard))
         })
+    }
+
+    /// Derives the remaining fuel from `fuel_start`, `copy_start` and the
+    /// current scaled copy `copy_now` of `induction`:
+    /// `fuel_start - (copy_now - copy_start) / step16`, using a shift when
+    /// the step is a power-of-two constant. When `cold` is set, the
+    /// computation is marked cold so only exit stubs run it.
+    fn derive_fuel(
+        &mut self,
+        fuel_start: Val,
+        copy_start: Val,
+        copy_now: Val,
+        induction: usize,
+        cold: bool,
+    ) -> Val {
+        let step = self.fast.as_ref().expect("a fast loop").plan.inductions[induction].step;
+        let step16 = self.step16(induction);
+        let prev = self.f.cold;
+        self.f.cold = cold;
+        let taken = match step {
+            RangeStep::Constant(step) if step.unsigned_abs().is_power_of_two() => {
+                let diff = if step > 0 {
+                    self.f.bin(Op::Sub, copy_now, copy_start)
+                } else {
+                    self.f.bin(Op::Sub, copy_start, copy_now)
+                };
+                let shift = 4 + step.unsigned_abs().trailing_zeros() as u8;
+                self.f.sar_cold(diff, shift)
+            }
+            _ => {
+                let diff = self.f.bin(Op::Sub, copy_now, copy_start);
+                self.f.bin(Op::SDiv, diff, step16)
+            }
+        };
+        let remaining = self.f.bin(Op::Sub, fuel_start, taken);
+        self.f.cold = prev;
+        remaining
     }
 
     /// Whether the guard on `condition` is the one the fast loop being
@@ -3809,9 +3983,6 @@ impl<'a> Lowerer<'a, '_> {
                 self.nearer(upward, end, scaled)
             };
         }
-        if end == NONE {
-            return self.reject("folded loop without a range check");
-        }
         if let Some(fold) = self.fast.as_mut().and_then(|fast| fast.fold.as_mut()) {
             fold.range_end = end;
         }
@@ -3828,6 +3999,9 @@ impl<'a> Lowerer<'a, '_> {
         let Some(fold) = self.fast.as_ref().and_then(|fast| fast.fold) else {
             return Ok(());
         };
+        if fold.range_end == NONE {
+            return Ok(());
+        }
         let (_, copy) = self.copy_of(fold.induction);
         let out = if fold.upward { Cc::Gt } else { Cc::Lt };
         let open = self.f.begin_if(out, copy, fold.range_end);
@@ -3889,38 +4063,42 @@ impl<'a> Lowerer<'a, '_> {
         else {
             return self.reject("folded loop without its limit");
         };
-        let Some(binding) = fast
+        let binding = fast
             .plan
             .checks
             .iter()
             .find(|check| check.induction == fold.induction)
-            .map(|check| check.binding)
-        else {
-            return self.reject("folded loop without a range check");
-        };
+            .map(|check| check.binding);
         let cap = match fast.plan.inductions[fold.induction].step {
             RangeStep::Constant(step) => (1 << 60) / (16 * step.abs().max(1)),
             RangeStep::Invariant { .. } => FOLD_FUEL_CAP,
         };
-        let length = self.words_of(binding)?.len;
-        if length == NONE {
-            return self.reject("range check on an array binding without a length");
-        }
         let (_, copy) = self.copy_of(fold.induction);
         let step = self.step16(fold.induction);
-        let end = self.nearer(fold.upward, limit, fold.range_end);
-        let open = self.f.begin_if(Cc::Lt, self.fuel, length);
-        let cap = self.iconst(cap);
-        let fuel = self.f.select_any(Cc::Lt, self.fuel, cap, self.fuel, cap);
-        let span = self.f.bin(Op::Mul, fuel, step);
-        let reach = self.f.bin(Op::Add, copy, span);
-        let short = self.iconst(if fold.upward { -1 } else { 1 });
-        let reach = self.f.bin(Op::Add, reach, short);
-        // The limit is the value the select keeps in place (its false arm),
-        // so the entry that skips the block finds it where the join reads it.
-        let nearer = if fold.upward { Cc::Lt } else { Cc::Gt };
-        let held = self.f.select_any(nearer, reach, end, reach, end);
-        let end = self.f.end_if(open, &[(held, end)]);
+        let clamp_fuel = |this: &mut Self, end: Val| {
+            let cap = this.iconst(cap);
+            let fuel = this.f.select_any(Cc::Lt, this.fuel, cap, this.fuel, cap);
+            let span = this.f.bin(Op::Mul, fuel, step);
+            let reach = this.f.bin(Op::Add, copy, span);
+            let short = this.iconst(if fold.upward { -1 } else { 1 });
+            let reach = this.f.bin(Op::Add, reach, short);
+            // The limit is the value the select keeps in place (its false arm),
+            // so the entry that skips the block finds it where the join reads it.
+            let nearer = if fold.upward { Cc::Lt } else { Cc::Gt };
+            this.f.select_any(nearer, reach, end, reach, end)
+        };
+        let end = if let Some(binding) = binding {
+            let length = self.words_of(binding)?.len;
+            if length == NONE {
+                return self.reject("range check on an array binding without a length");
+            }
+            let end = self.nearer(fold.upward, limit, fold.range_end);
+            let open = self.f.begin_if(Cc::Lt, self.fuel, length);
+            let held = clamp_fuel(self, end);
+            self.f.end_if(open, &[(held, end)])
+        } else {
+            clamp_fuel(self, limit)
+        };
         if let Some(fold) = self.fast.as_mut().and_then(|fast| fast.fold.as_mut()) {
             fold.end = end;
         }
@@ -3997,28 +4175,31 @@ impl<'a> Lowerer<'a, '_> {
         else {
             return self.reject("folded loop without its limit");
         };
-        let dropped: Vec<usize> = (0..fast.plan.inductions.len())
-            .filter(|index| fast.dropped[*index])
-            .collect();
+        let induction_count = fast.plan.inductions.len();
+        let derived = fast.derived_fuel;
         let (at, _) = self.copy_of(fold.induction);
         let stepped = copies[at];
         let one = self.iconst(1);
         let zero = self.iconst(0);
-        let remaining = self.f.bin(Op::Sub, self.fuel, one);
+        let remaining_carried = derived.is_none().then(|| self.f.bin(Op::Sub, self.fuel, one));
         // The exits of the block are filled inside it, from its values:
         // no guard outside the block leaves through them.
         let out = if fold.upward { Cc::Gt } else { Cc::Lt };
         let open = self.f.begin_if(out, stepped, fold.end);
         let mut saved: Vec<(usize, Val)> = Vec::new();
-        for index in dropped {
+        for index in 0..induction_count {
+            let is_dropped = self.fast.as_ref().expect("checked above").dropped[index];
             let (at, _) = self.copy_of(index);
             let step = self.step16(index);
             let started = self.f.bin(Op::Sub, copies[at], step);
             // Cold: an exit that stores one computes it, and a side that
-            // takes one has it made here.
+            // takes one has it made here. Recomputing `old` from the stepped
+            // copy for non-dropped inductions too lets the loop step its
+            // parameter in place instead of copying the old value across the
+            // back edge just for the closing guard's exit.
             let float = self.fast.as_ref().expect("checked above").plan.inductions[index].float;
             let old = self.uncopied(started, float);
-            let new = self.uncopied(copies[at], float);
+            let new = is_dropped.then(|| self.uncopied(copies[at], float));
             let fast = self.fast.as_ref().expect("checked above");
             let induction = &fast.plan.inductions[index];
             for (param, info) in ir.loop_params.iter().enumerate() {
@@ -4027,10 +4208,19 @@ impl<'a> Lowerer<'a, '_> {
                     self.s.vals[info.value.index()] = old;
                 }
             }
-            let stepped = args[induction.root].index();
-            saved.push((stepped, self.s.vals[stepped]));
-            self.s.vals[stepped] = new;
+            if let Some(new) = new {
+                let stepped = args[induction.root].index();
+                saved.push((stepped, self.s.vals[stepped]));
+                self.s.vals[stepped] = new;
+            }
         }
+        let remaining = match remaining_carried {
+            Some(remaining) => remaining,
+            None => {
+                let (fuel_start, copy_start, induction, _) = derived.expect("checked");
+                self.derive_fuel(fuel_start, copy_start, stepped, induction, false)
+            }
+        };
         let before = self.f.bin(Op::Add, remaining, one);
         self.fuel = before;
         let condition = fold.condition.index();
@@ -4060,7 +4250,9 @@ impl<'a> Lowerer<'a, '_> {
         for (index, val) in saved.into_iter().rev() {
             self.s.vals[index] = val;
         }
-        next.push(remaining);
+        if let Some(remaining) = remaining_carried {
+            next.push(remaining);
+        }
         next.extend_from_slice(copies);
         self.f.back(next);
         #[cfg(test)]

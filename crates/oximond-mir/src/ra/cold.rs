@@ -373,6 +373,41 @@ impl<T: Target> Compiler<T> {
                 self.t.alu(&mut self.stubs, Op::Sar, t, t, Src::Imm(count));
                 continue;
             }
+            if matches!(inst.op, Op::Add | Op::Sub) {
+                debug_assert_eq!(class_of_reg(t), Class::Gpr);
+                if al != Loc::Reg(t) {
+                    self.t.mov(&mut self.stubs, Loc::Reg(t), al);
+                }
+                let src = match self.cv_loc(b) {
+                    Loc::Reg(r) => Src::Reg(r),
+                    Loc::Slot(k) if self.t.mem_src_ok(inst.op, Ty::I64) => Src::Slot(k),
+                    Loc::Imm(v) if self.t.imm_ok(inst.op, Ty::I64, v) => Src::Imm(v),
+                    other => {
+                        let s = self.t.scratch_gpr();
+                        self.t.mov(&mut self.stubs, Loc::Reg(s), other);
+                        Src::Reg(s)
+                    }
+                };
+                self.t.alu(&mut self.stubs, inst.op, t, t, src);
+                continue;
+            }
+            if inst.op == Op::SDiv {
+                debug_assert_eq!(class_of_reg(t), Class::Gpr);
+                if al != Loc::Reg(t) {
+                    self.t.mov(&mut self.stubs, Loc::Reg(t), al);
+                }
+                let src = match self.cv_loc(b) {
+                    Loc::Reg(r) => Src::Reg(r),
+                    Loc::Slot(k) => Src::Slot(k),
+                    other => {
+                        let s = self.t.scratch_gpr();
+                        self.t.mov(&mut self.stubs, Loc::Reg(s), other);
+                        Src::Reg(s)
+                    }
+                };
+                self.t.divide(&mut self.stubs, Op::SDiv, t, t, src);
+                continue;
+            }
             debug_assert_eq!(class_of_reg(t), Class::Fpr);
             if inst.op == Op::I2F {
                 // The operand is an integer: a register converts as it is, a

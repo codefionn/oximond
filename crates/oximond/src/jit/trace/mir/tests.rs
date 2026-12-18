@@ -790,12 +790,13 @@ fn values_only_exits_read_match_cranelift() {
                 fuel,
             );
         }
-        // The stubs of the two exits compute the four values, seven MIR
+        // The stubs of the two exits in each version of the keyless counted
+        // loop (fast folded and guarded) compute the four values, seven MIR
         // operations each (the modulo is four). When the back edge takes the
         // sum, the product it reads stays in the loop too.
         compile(&ir, OPTIMIZED, true);
         let compiled = LAST_STATS.with(Cell::get).expect("a MIR compile");
-        let (stubs, ops) = if shared { (2, 10) } else { (2, 14) };
+        let (stubs, ops) = if shared { (4, 20) } else { (4, 28) };
         assert_eq!(
             (compiled.cold_stubs, compiled.cold_ops),
             (stubs, ops),

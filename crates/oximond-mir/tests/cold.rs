@@ -447,3 +447,59 @@ fn a_cold_conversion_reads_its_integer_in_the_stub() {
         assert_eq!(st.cold_hot, 0, "{st:?}");
     }
 }
+
+/// Cold integer arithmetic (`Add`, `Sub`, `SDiv`) runs in the exit stub so
+/// derived-fuel expressions (`(end - copy) / step`) cost nothing inside the loop.
+#[test]
+fn cold_integer_arithmetic_runs_in_the_exit_stub() {
+    for spilled in [0usize, 12] {
+        let mut f = Func::new();
+        let (inputs, _) = f.entry();
+        let n = count_input(&mut f, inputs);
+        let step_in = f.load(Ty::I64, inputs, NONE, 1, 24);
+        let sixteen = f.iconst(16);
+        let end = f.bin(Op::Mul, n, sixteen);
+        let step = f.bin(Op::Mul, step_in, sixteen);
+        let crowd: Vec<Val> = (0..spilled)
+            .map(|at| {
+                let c = f.iconst(5 + at as i64);
+                f.bin(Op::Add, n, c)
+            })
+            .collect();
+        let start = f.iconst(0);
+        let first = f.header(&[start]);
+        let copy = first;
+        let (diff, q, sum) = cold(&mut f, |f| {
+            let diff = f.bin(Op::Sub, end, copy);
+            let q = f.bin(Op::SDiv, diff, step);
+            let one = f.iconst(1);
+            let sum = f.bin(Op::Add, q, one);
+            (diff, q, sum)
+        });
+        let stepped = f.bin(Op::Add, copy, step);
+        let mut snap: Vec<(Val, u32)> = vec![(copy, 0), (diff, 1), (q, 2), (sum, 3)];
+        for (at, v) in crowd.iter().enumerate() {
+            snap.push((*v, 4 + at as u32));
+        }
+        f.guard(Cc::Lt, stepped, end, &snap);
+        f.back(&[stepped]);
+        let st = check(
+            &f,
+            &[Input::Int(12), Input::Int(3)],
+            "cold integer arithmetic",
+            &[
+                &|_| {},
+                &|sc| {
+                    sc.inputs[1] = 20;
+                    sc.inputs[3] = 2;
+                },
+                &|sc| {
+                    sc.inputs[1] = 7;
+                    sc.inputs[3] = 1;
+                },
+            ],
+        );
+        assert_eq!((st.cold_stubs, st.cold_ops), (1, 3), "{st:?}");
+        assert_eq!(st.cold_hot, 0, "{st:?}");
+    }
+}

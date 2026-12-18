@@ -131,6 +131,10 @@ pub const VERSIONED_INSTRUCTIONS_PER_CHECK: usize = 32;
 /// share their check.
 #[must_use]
 pub fn versioning_pays(plan: &RangePlan, tree_size: usize) -> bool {
+    if plan.keys.is_empty() {
+        let weight = if plan.inductions.is_empty() { 0 } else { 2 };
+        return weight * VERSIONED_INSTRUCTIONS_PER_CHECK >= tree_size;
+    }
     let mut keys: Vec<ValueId> = plan.keys.iter().map(|key| key.key).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -265,6 +269,10 @@ pub struct RangeOptions {
     /// `None`) and compares the key of each load keyed on one with the
     /// array's length.
     pub open: bool,
+    /// Keep a single counted induction even when the loop has no proven array
+    /// keys, so the backend can fold its bound and fuel checks into one
+    /// integer compare and derive fuel from the induction copy.
+    pub keyless: bool,
 }
 
 /// Whether `root` may resize an array other than through an
@@ -489,12 +497,29 @@ impl RangePlan {
                 }),
             }
         }
-        // An induction no proven key uses costs checks for nothing.
+        // An induction no proven key uses costs checks for nothing, unless the
+        // backend asked for a keyless plan for a counted loop.
         let used: Vec<bool> = (0..plan.inductions.len())
             .map(|index| plan.checks.iter().any(|check| check.induction == index))
             .collect();
         if !used.iter().any(|used| *used) {
-            return None;
+            if !options.keyless {
+                return None;
+            }
+            let chosen = plan
+                .inductions
+                .iter()
+                .position(|induction| induction.bound.is_some() && induction.tested.is_none())?;
+            let mut induction = plan.inductions.swap_remove(chosen);
+            for (param, member) in family.iter().enumerate() {
+                if *member == Some(chosen) && !induction.params.contains(&param) {
+                    induction.params.push(param);
+                }
+            }
+            induction.params.sort_unstable();
+            plan.inductions.clear();
+            plan.inductions.push(induction);
+            return Some(plan);
         }
         let renumber: Vec<usize> = used
             .iter()
