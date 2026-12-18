@@ -2707,6 +2707,7 @@ fn held_registers(members: &[&TraceIr]) -> Vec<Box<[u16]>> {
                 *slot = Some(input.value);
             }
         }
+        let mut prev_regs: Option<&crate::jit_ir::trace::RegisterMap> = None;
         for snapshot in &member.snapshots {
             let Some(frame) = snapshot
                 .frames
@@ -2715,16 +2716,27 @@ fn held_registers(members: &[&TraceIr]) -> Vec<Box<[u16]>> {
             else {
                 return none();
             };
-            for (register, entry) in frame.registers.iter().enumerate().take(guest) {
-                let entered = match entry {
-                    RegisterEntry::Unchanged => true,
-                    RegisterEntry::Value(value) => input_of[register] == Some(*value),
-                    _ => false,
-                };
-                if !entered {
-                    held[register] = false;
+            for (first, run) in frame.registers.changed_from(prev_regs) {
+                if first >= guest {
+                    break;
+                }
+                let take = (guest - first).min(run.len());
+                for (offset, entry) in run[..take].iter().enumerate() {
+                    let register = first + offset;
+                    if !held[register] {
+                        continue;
+                    }
+                    let entered = match entry {
+                        RegisterEntry::Unchanged => true,
+                        RegisterEntry::Value(value) => input_of[register] == Some(*value),
+                        _ => false,
+                    };
+                    if !entered {
+                        held[register] = false;
+                    }
                 }
             }
+            prev_regs = Some(&frame.registers);
             for number in &snapshot.numbers {
                 if let Some(held) = usize::try_from(number.register)
                     .ok()
@@ -2832,6 +2844,8 @@ fn plan_member(
             _ => None,
         })
         .collect();
+    let mut values_scratch: Vec<ValueId> = Vec::new();
+    let mut kept_scratch: Vec<ValueId> = Vec::new();
     for (guard, info) in ir.guards.iter().enumerate() {
         let snapshot = &ir.snapshots[info.snapshot.index()];
         let class = match snapshot.phase {
@@ -2855,6 +2869,8 @@ fn plan_member(
             class,
             Some((guard_kinds[guard], info.origin)),
             held,
+            &mut values_scratch,
+            &mut kept_scratch,
         )?);
     }
     // A self call's activation unwinds through its call's snapshot.
@@ -2871,6 +2887,8 @@ fn plan_member(
             TraceExitClass::Unwind,
             None,
             held,
+            &mut values_scratch,
+            &mut kept_scratch,
         )?);
         unwinds.push((guard.index(), descriptors.len() - 1));
     }
@@ -2890,6 +2908,8 @@ fn plan_member(
                 TraceExitClass::Poll,
                 None,
                 held,
+                &mut values_scratch,
+                &mut kept_scratch,
             )?);
             Some(descriptors.len() - 1)
         }
@@ -2904,6 +2924,8 @@ fn plan_member(
                 TraceExitClass::LoopComplete,
                 None,
                 held,
+                &mut values_scratch,
+                &mut kept_scratch,
             )?);
             Some(descriptors.len() - 1)
         }
@@ -3226,11 +3248,13 @@ fn describe(
     class: TraceExitClass,
     guard: Option<(TraceGuardClass, u32)>,
     held: &[u16],
+    values: &mut Vec<ValueId>,
+    kept: &mut Vec<ValueId>,
 ) -> Result<ExitDescriptor, TraceCompileError> {
-    let mut values: Vec<ValueId> = Vec::new();
+    values.clear();
     snapshot.for_each_value(|value| values.push(value));
     values.sort_unstable();
-    let kept = kept_by_frame(ir, snapshot, held);
+    kept_by_frame(ir, snapshot, held, kept);
     let mut slots = Vec::with_capacity(values.len());
     let mut next = 0_u32;
     let mut at = 0;
@@ -3272,10 +3296,10 @@ fn describe(
 /// register of the root frame in `held` (see [`PlanContext::held`]) that
 /// holds the member's own entry input for it. A register whose number has a
 /// run-time subtype is never one (the restore converts it).
-fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16]) -> Vec<ValueId> {
-    let mut kept = Vec::new();
+fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16], kept: &mut Vec<ValueId>) {
+    kept.clear();
     let Some(frame) = snapshot.frames.first() else {
-        return kept;
+        return;
     };
     if held.is_empty()
         || !ir
@@ -3283,7 +3307,7 @@ fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16]) -> Vec<ValueId
             .get(frame.frame.index())
             .is_some_and(|info| info.is_root() && info.activation.is_none())
     {
-        return kept;
+        return;
     }
     for &register in held {
         let Some(RegisterEntry::Value(value)) = frame.registers.get(usize::from(register)) else {
@@ -3299,7 +3323,6 @@ fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16]) -> Vec<ValueId
         }
     }
     kept.sort_unstable();
-    kept
 }
 
 /// Whether `member` has an array set that can reach the VM's store entry: a

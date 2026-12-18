@@ -56,9 +56,9 @@ use super::ir::{
     ValueId, ValueInfo,
 };
 use super::register_map::RegisterMap;
-use super::snapshot::{
-    RegisterEntry, Snapshot, SnapshotFrame, replace_root_entry, rewrite_entries,
-};
+#[cfg(debug_assertions)]
+use super::snapshot::rewrite_entries;
+use super::snapshot::{RegisterEntry, Snapshot, SnapshotFrame, replace_root_entry};
 use crate::jit_ir::Comparison;
 
 /// Whether `side` takes every register of the root frame that `snapshot`
@@ -1132,22 +1132,64 @@ fn carry_together(root: &mut TraceIr, carry: &[(u16, TraceType)]) -> Result<(), 
         for instruction in &mut root.body {
             instruction.op.operands_mut(replace);
         }
-        rewrite_entries(&mut root.snapshots, |entry| {
-            if let RegisterEntry::Value(value) = entry {
-                replace(value);
-            }
-        });
         if let TraceTerminator::LoopBack { args } = &mut root.terminator {
             args.iter_mut().for_each(replace);
         }
     }
-    for (register, param) in params {
-        replace_root_entry(
-            &mut root.snapshots,
-            usize::from(register),
-            RegisterEntry::Unchanged,
-            RegisterEntry::Value(param),
-        );
+    if !renamed.is_empty() || !params.is_empty() {
+        // Rewrite value aliases and fill carried `Unchanged` root registers in
+        // a single shared-run pass over `root.snapshots`, avoiding one full
+        // pass per carried register.
+        let mut previous: Vec<(RegisterMap, RegisterMap)> = Vec::new();
+        for snapshot in &mut root.snapshots {
+            for (position, frame) in snapshot.frames.iter_mut().enumerate() {
+                let is_root = position == 0;
+                if !is_root && renamed.is_empty() {
+                    continue;
+                }
+                let made = frame.registers.rewritten(
+                    previous.get(position).map(|(old, new)| (old, new)),
+                    |first, _, run| {
+                        for (offset, entry) in run.iter_mut().enumerate() {
+                            match entry {
+                                RegisterEntry::Value(value) if !renamed.is_empty() => {
+                                    if let Some((_, param)) =
+                                        renamed.iter().find(|(input, _)| input == value)
+                                    {
+                                        *value = *param;
+                                    }
+                                }
+                                RegisterEntry::Unchanged if is_root => {
+                                    let reg = first + offset;
+                                    if let Some(&(_, param)) = params
+                                        .iter()
+                                        .find(|(register, _)| usize::from(*register) == reg)
+                                    {
+                                        *entry = RegisterEntry::Value(param);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    },
+                );
+                let old = std::mem::replace(&mut frame.registers, made.clone());
+                if position < previous.len() {
+                    previous[position] = (old, made);
+                } else {
+                    previous.push((old, made));
+                }
+            }
+            if !renamed.is_empty() {
+                snapshot.recipe_entries_mut(|entry| {
+                    if let RegisterEntry::Value(value) = entry
+                        && let Some((_, param)) = renamed.iter().find(|(input, _)| input == value)
+                    {
+                        *value = *param;
+                    }
+                });
+            }
+        }
     }
     Ok(())
 }

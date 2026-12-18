@@ -371,9 +371,12 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
     // Sorted once: every register of every snapshot looks itself up.
     let mut written = ir.written_registers.clone();
     written.sort_unstable();
+    let has_untyped = ir.entry.inputs.iter().any(|input| input.ty == TraceType::Any);
+    let mut prev_unchanged: Option<&Snapshot> = None;
     for snapshot in &ir.snapshots {
         if !entry_state[snapshot.id.index()] {
-            verify_unchanged_entries(ir, &written, snapshot)?;
+            verify_unchanged_entries(ir, &written, has_untyped, snapshot, prev_unchanged)?;
+            prev_unchanged = Some(snapshot);
         }
     }
 
@@ -1484,10 +1487,18 @@ fn entry_state_snapshots(ir: &TraceIr) -> Result<Vec<bool>, TraceVerifyError> {
 fn verify_unchanged_entries(
     ir: &TraceIr,
     written: &[(FrameId, u16)],
+    has_untyped: bool,
     snapshot: &Snapshot,
+    previous: Option<&Snapshot>,
 ) -> Result<(), TraceVerifyError> {
     let guest = usize::from(ir.frames[0].register_count).saturating_sub(ir.external.len());
-    for frame in &snapshot.frames {
+    for (position, frame) in snapshot.frames.iter().enumerate() {
+        let prev_frame = previous
+            .and_then(|prev| prev.frames.get(position))
+            .filter(|prev| prev.frame == frame.frame);
+        if prev_frame.is_some_and(|prev| frame.registers.is(&prev.registers)) {
+            continue;
+        }
         // A later activation of the root frame shares the root's window: the
         // trace writes it under the root frame's id.
         let activation = ir
@@ -1505,7 +1516,8 @@ fn verify_unchanged_entries(
             .take_while(|(frame, _)| *frame == window);
         let mut in_window = in_window.map(|(_, register)| *register).peekable();
         let untyped = |register16: u16| {
-            window == FrameId(0)
+            has_untyped
+                && window == FrameId(0)
                 && ir
                     .entry
                     .inputs
@@ -1516,8 +1528,14 @@ fn verify_unchanged_entries(
             // The root frame's own registers: the only fault is a written
             // one kept `Unchanged`, so only the written registers are
             // looked at, not every register of every snapshot.
+            let prev_regs = prev_frame.map(|prev| &prev.registers);
             for register16 in in_window {
                 let register = usize::from(register16);
+                if prev_regs
+                    .is_some_and(|prev| frame.registers.shares_run(prev, register / super::register_map::RUN))
+                {
+                    continue;
+                }
                 if matches!(
                     frame.registers.get(register),
                     Some(RegisterEntry::Unchanged)
@@ -3517,6 +3535,9 @@ fn snapshot_values(
 /// and leave through its own `Before` snapshot: nothing it did is visible
 /// then.
 fn verify_borrows(ir: &TraceIr) -> Result<(), TraceVerifyError> {
+    if !ir.values.iter().any(|info| info.ty.is_borrowed()) {
+        return Ok(());
+    }
     let flat: Vec<&TraceInstruction> = ir.preheader.iter().chain(&ir.body).collect();
     let end = flat.len();
     // The flat position of each borrow's definition and its last use.

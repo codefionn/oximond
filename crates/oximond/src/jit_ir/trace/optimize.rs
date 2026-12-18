@@ -665,14 +665,39 @@ fn optimize_pipeline(
         return (ir.clone(), OptimizeStats::default());
     }
     let mut stats = OptimizeStats::default();
-    // Load forwarding runs only on a trace with table loads. No pass adds
-    // one, so the source answers for every round.
+    // Load forwarding and string-sinking passes only run when the trace
+    // actually holds operations they can act on. No pass adds one, so the
+    // source answers for every round.
     let has_loads = has_table_loads(ir);
+    let has_concat_len = ir.body.iter().any(|instruction| {
+        matches!(
+            instruction.op,
+            TraceOp::HostCall {
+                function: HostFunction::StringLength,
+                ..
+            }
+        )
+    });
+    let has_slices = ir.body.iter().any(|instruction| {
+        matches!(
+            instruction.op,
+            TraceOp::CallHelper {
+                helper: HelperId::STRING_SLICE,
+                ..
+            }
+        )
+    });
     let current = if always_rebuild {
         // Draft::finish renumbers the values and drops unreferenced
         // snapshots, so every pass sees a normal form.
         let mut current = Draft::new(ir).finish();
-        run_passes(&options, writes, has_loads, &mut |name, pass| {
+        run_passes(
+            &options,
+            writes,
+            has_loads,
+            has_concat_len,
+            has_slices,
+            &mut |name, pass| {
             let mut local = OptimizeStats::default();
             let mut draft = Draft::new(&current);
             pass(&mut draft, &mut local);
@@ -695,7 +720,13 @@ fn optimize_pipeline(
         current
     } else {
         let mut draft = icount("draft", || Draft::new(ir));
-        run_passes(&options, writes, has_loads, &mut |name, pass| {
+        run_passes(
+            &options,
+            writes,
+            has_loads,
+            has_concat_len,
+            has_slices,
+            &mut |name, pass| {
             let mut local = OptimizeStats::default();
             icount(name, || pass(&mut draft, &mut local));
             let changes = local.total();
@@ -744,6 +775,8 @@ fn run_passes(
     options: &OptimizeOptions,
     writes: &TreeWrites,
     has_loads: bool,
+    has_concat_len: bool,
+    has_slices: bool,
     step: &mut dyn FnMut(&'static str, Pass<'_>) -> u32,
 ) {
     let sink = |draft: &mut Draft<'_>, stats: &mut OptimizeStats| {
@@ -753,8 +786,12 @@ fn run_passes(
         OptimizeLevel::Baseline => {
             step("copy-elimination", &eliminate_copies_in);
             step("guard-elimination", &eliminate_guards_in);
-            step("concat-length", &sink_concat_lengths_in);
-            step("substrings", &sink);
+            if has_concat_len {
+                step("concat-length", &sink_concat_lengths_in);
+            }
+            if has_slices {
+                step("substrings", &sink);
+            }
             step("dead-code", &eliminate_dead_code_in);
         }
         OptimizeLevel::Optimized => {
@@ -773,10 +810,17 @@ fn run_passes(
                     changes += removed;
                 }
                 changes += step("value-numbering", &number_values_in);
-                changes += step("concat-length", &sink_concat_lengths_in);
-                changes += step("substrings", &sink);
-                changes += step("dead-code", &eliminate_dead_code_in);
-                if changes == 0 {
+                if has_concat_len {
+                    changes += step("concat-length", &sink_concat_lengths_in);
+                }
+                if has_slices {
+                    changes += step("substrings", &sink);
+                }
+                let dce = step("dead-code", &eliminate_dead_code_in);
+                // Dead-code elimination is a complete single backward sweep;
+                // without string-sinking ops, removing dead instructions cannot
+                // unlock any earlier pass.
+                if changes == 0 && (dce == 0 || (!has_concat_len && !has_slices)) {
                     break;
                 }
             }
@@ -1226,36 +1270,54 @@ impl<'a> Draft<'a> {
 
         // What a snapshot entry naming each source value becomes, worked out
         // once per value: snapshots name the same values many times over.
+        let mut needs_rewrite = false;
         let entry_of: Vec<Option<RegisterEntry>> = (0..src.values.len())
             .map(|index| {
-                let value = resolve(
-                    repl,
-                    ValueId(u32::try_from(index).expect("value count fits u32")),
-                );
-                match self.consts[value.index()].filter(|scalar| !scalar.ty().is_opaque()) {
+                let old_id = ValueId(u32::try_from(index).expect("value count fits u32"));
+                let value = resolve(repl, old_id);
+                let mapped = match self.consts[value.index()]
+                    .filter(|scalar| !scalar.ty().is_opaque())
+                {
                     Some(scalar) => Some(RegisterEntry::Const(scalar)),
                     None => ids[value.index()].map(RegisterEntry::Value),
+                };
+                if let Some(entry) = mapped
+                    && entry != RegisterEntry::Value(old_id)
+                {
+                    needs_rewrite = true;
                 }
+                mapped
             })
             .collect();
-        let mut snapshots: Vec<Snapshot> = self
-            .snapshots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, snapshot)| {
-                let id = snapshot_ids[index]?;
-                let mut snapshot = snapshot.clone();
-                snapshot.id = id;
-                Some(snapshot)
-            })
-            .collect();
+        let mut snapshots: Vec<Snapshot> = match self.snapshots {
+            Cow::Owned(owned) => owned
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, mut snapshot)| {
+                    snapshot.id = snapshot_ids[index]?;
+                    Some(snapshot)
+                })
+                .collect(),
+            Cow::Borrowed(borrowed) => borrowed
+                .iter()
+                .enumerate()
+                .filter_map(|(index, snapshot)| {
+                    let id = snapshot_ids[index]?;
+                    let mut snapshot = snapshot.clone();
+                    snapshot.id = id;
+                    Some(snapshot)
+                })
+                .collect(),
+        };
         // One answer per value, so a run of a register map that snapshots
         // share is renamed once and stays shared.
-        super::snapshot::rewrite_entries(&mut snapshots, |entry| {
-            if let RegisterEntry::Value(value) = entry {
-                *entry = entry_of[value.index()].expect("a live operand is defined");
-            }
-        });
+        if needs_rewrite {
+            super::snapshot::rewrite_entries(&mut snapshots, |entry| {
+                if let RegisterEntry::Value(value) = entry {
+                    *entry = entry_of[value.index()].expect("a live operand is defined");
+                }
+            });
+        }
 
         let terminator = match &src.terminator {
             TraceTerminator::LoopBack { args } => TraceTerminator::LoopBack {

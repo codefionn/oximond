@@ -275,6 +275,9 @@ struct Analysis {
     /// Index into `sets`, per pc.
     index: Vec<u32>,
     sets: Vec<RegisterSet>,
+    /// Registers captured by any nested prototype's upvalues, observable
+    /// everywhere in the chunk.
+    captured: RegisterSet,
 }
 
 impl Analysis {
@@ -284,6 +287,7 @@ impl Analysis {
             counts: vec![256; len],
             index: vec![0; len],
             sets: vec![RegisterSet::ALL],
+            captured: RegisterSet::EMPTY,
         }
     }
 }
@@ -414,10 +418,19 @@ fn analyze(chunk: &Chunk) -> Analysis {
         counts.push(count);
         previous = Some((set, id, count));
     }
+    let mut captured = [0u64; 4];
+    for prototype in &chunk.prototypes {
+        for upvalue in &prototype.upvalues {
+            if let UpvalueSource::ParentRegister(register) = upvalue.source {
+                insert(&mut captured, register);
+            }
+        }
+    }
     Analysis {
         counts,
         index,
         sets,
+        captured: RegisterSet(captured),
     }
 }
 
@@ -565,6 +578,20 @@ impl Chunk {
             .index
             .get(pc)
             .map_or(RegisterSet::ALL, |index| analysis.sets[*index as usize])
+    }
+
+    /// The registers observable when resuming the interpreter at `pc`: every
+    /// register live at `pc` plus every register captured by a nested closure.
+    /// A pc outside the code reports every register.
+    #[must_use]
+    pub fn observable_registers_at(&self, pc: usize) -> RegisterSet {
+        let analysis = self.live.slot().get_or_init(|| Arc::new(analyze(self)));
+        analysis
+            .index
+            .get(pc)
+            .map_or(RegisterSet::ALL, |index| {
+                analysis.sets[*index as usize].union(analysis.captured)
+            })
     }
 
     /// The registers the instruction at `pc` reads, by its register effects

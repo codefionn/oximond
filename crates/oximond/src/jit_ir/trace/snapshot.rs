@@ -402,7 +402,7 @@ impl Snapshot {
 
     /// Calls `visit` for every entry outside the frames' register maps: the
     /// values of each recipe and the subtype tags.
-    fn recipe_entries_mut(&mut self, mut visit: impl FnMut(&mut RegisterEntry)) {
+    pub(crate) fn recipe_entries_mut(&mut self, mut visit: impl FnMut(&mut RegisterEntry)) {
         for table in &mut self.virtuals {
             table.array.iter_mut().for_each(&mut visit);
             table.fields.iter_mut().for_each(|(_, entry)| visit(entry));

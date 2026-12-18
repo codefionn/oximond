@@ -14,14 +14,10 @@
 //! freed): native code must neither read it nor guard its type. Captured
 //! registers are added on top for the whole chunk.
 
-use crate::bytecode::{Chunk, UpvalueSource};
+use crate::bytecode::Chunk;
 
 /// A set of the 256 addressable frame registers.
 pub type RegisterSet = [u64; 4];
-
-fn insert(set: &mut RegisterSet, register: u8) {
-    set[usize::from(register) / 64] |= 1 << (register % 64);
-}
 
 #[must_use]
 pub fn register_set_contains(set: &RegisterSet, register: u8) -> bool {
@@ -32,32 +28,7 @@ pub fn register_set_contains(set: &RegisterSet, register: u8) -> bool {
 /// it resumes the interpreter at that pc.
 #[must_use]
 pub fn observable_registers(chunk: &Chunk) -> Vec<RegisterSet> {
-    let mut live = (0..chunk.code.len())
-        .map(|pc| {
-            let registers = chunk.live_registers(pc);
-            let mut set = [0u64; 4];
-            // Every register in the set lies below the live count.
-            for register in (0..chunk.live_register_count(pc)).filter_map(|r| u8::try_from(r).ok())
-            {
-                if registers.contains(register) {
-                    insert(&mut set, register);
-                }
-            }
-            set
-        })
-        .collect::<Vec<_>>();
-    let mut captured = [0u64; 4];
-    for prototype in &chunk.prototypes {
-        for upvalue in &prototype.upvalues {
-            if let UpvalueSource::ParentRegister(register) = upvalue.source {
-                insert(&mut captured, register);
-            }
-        }
-    }
-    for set in &mut live {
-        for word in 0..4 {
-            set[word] |= captured[word];
-        }
-    }
-    live
+    (0..chunk.code.len())
+        .map(|pc| chunk.observable_registers_at(pc).words())
+        .collect()
 }
