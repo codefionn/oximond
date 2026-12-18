@@ -473,9 +473,9 @@ pub struct Vm {
     /// handle index: one indexed load where `host_functions` is a tree walk
     /// on every host call.
     host_dispatch: Vec<Option<(HostCallback, u64)>>,
-    /// The [`HostDirectCallback`] of each host function that has one, by
-    /// native handle index like `host_dispatch`.
-    host_direct: Vec<Option<HostDirectCallback>>,
+    /// The [`HostDirectCallback`] and token of each host function that has one,
+    /// by native handle index like `host_dispatch`.
+    host_direct: Vec<Option<(HostDirectCallback, u64)>>,
     /// Roots of the Lua stacks suspended under each active host callback.
     suspended_roots: Vec<GcRoots>,
     /// Emptied roots of finished host callbacks, whose buffers the next
@@ -1329,6 +1329,123 @@ impl Vm {
         let mut frames = self.spare_host_stacks.pop().unwrap_or_default();
         frames.push(initial);
         self.run_pushed(frames)
+    }
+
+    /// Runs the host entry whose bottom activation `frames` holds, leaving its
+    /// results in `self.host_returned` (reusing its buffer) and recycling the
+    /// stack. Takes the fast interpreter directly when no hooks, interrupts,
+    /// sampler, or native trace entry apply.
+    fn run_pushed_to_host_buf(&mut self, mut frames: CallStack) -> VmResult<()> {
+        frames.set_host_entry();
+        if self.sampler.is_none()
+            && self.debug_hooks.is_empty()
+            && !self.interrupt_pending()
+            && !self.native_entry_possible(&frames[0])
+            && self.fast_path_eligible(&frames[0], false)
+        {
+            match self.interpret_fast(&mut frames) {
+                Ok(crate::vm::fast_path::FastExit::Returned) => {
+                    if self.spare_host_stacks.len() < SPARE_HOST_STACKS
+                        && let Some(frames) = frames.recycled()
+                    {
+                        self.spare_host_stacks.push(frames);
+                    }
+                    return Ok(());
+                }
+                Ok(exit) => {
+                    let result = self.finish_host_fast_exit(&mut frames, exit);
+                    if self.spare_host_stacks.len() < SPARE_HOST_STACKS
+                        && let Some(frames) = frames.recycled()
+                    {
+                        self.spare_host_stacks.push(frames);
+                    }
+                    return result;
+                }
+                Err(error) => {
+                    let result = self.unwind_host_fast_error(&mut frames, error);
+                    if self.spare_host_stacks.len() < SPARE_HOST_STACKS
+                        && let Some(frames) = frames.recycled()
+                    {
+                        self.spare_host_stacks.push(frames);
+                    }
+                    return result;
+                }
+            }
+        }
+        if self.sampler.is_some() {
+            self.sample_host_entry();
+        }
+        let result = self.run_stack_inner(&mut frames);
+        if self.spare_host_stacks.len() < SPARE_HOST_STACKS
+            && let Some(frames) = frames.recycled()
+        {
+            self.spare_host_stacks.push(frames);
+        }
+        match result {
+            Ok(values) => {
+                self.host_returned = values;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_host_fast_exit(
+        &mut self,
+        frames: &mut CallStack,
+        exit: crate::vm::fast_path::FastExit,
+    ) -> VmResult<()> {
+        use crate::vm::fast_path::FastExit;
+        match exit {
+            FastExit::Returned => return Ok(()),
+            FastExit::Safepoint => {
+                self.gc_safepoint(frames)?;
+                self.gc_observed_allocation_serial = self.runtime.allocation_serial();
+            }
+            FastExit::Fallback | FastExit::IndexMiss | FastExit::NewIndexMiss | FastExit::Declined => {
+                match self.interpret(frames, true) {
+                    Ok(Some(values)) => {
+                        self.host_returned = values;
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(error) => return self.unwind_host_fast_error(frames, error),
+                }
+            }
+            FastExit::Backedge | FastExit::Yielded | FastExit::CountHook => {}
+        }
+        match self.run_stack_inner(frames) {
+            Ok(values) => {
+                self.host_returned = values;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_host_fast_error(&mut self, frames: &mut CallStack, error: VmError) -> VmResult<()> {
+        if frames.is_empty() {
+            return Err(error);
+        }
+        let error = locate_runtime_error(frames, self.compatibility, error);
+        if let Some(action) = self.resume_unwind_handler_error(frames, error.clone())? {
+            if let UnwindAction::Return(error) = action {
+                return Err(error);
+            }
+        } else if let UnwindAction::Return(error) = self.begin_error_unwind(frames, error)? {
+            return Err(error);
+        }
+        match self.run_stack_inner(frames) {
+            Ok(values) => {
+                self.host_returned = values;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Runs the host entry whose bottom activation `frames` holds, then

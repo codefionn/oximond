@@ -476,13 +476,13 @@ impl Vm {
             return false;
         };
         let slot = function.index() as usize;
-        if !self.is_host_function(*function) {
+        let Some(&Some((_, token))) = self.host_dispatch.get(slot) else {
             return false;
-        }
+        };
         if self.host_direct.len() <= slot {
             self.host_direct.resize(slot + 1, None);
         }
-        self.host_direct[slot] = Some(direct);
+        self.host_direct[slot] = Some((direct, token));
         true
     }
 
@@ -497,10 +497,55 @@ impl Vm {
         if count > HOST_FAST_ARGUMENTS {
             return None;
         }
-        let slot = function.index() as usize;
-        let direct = (*self.host_direct.get(slot)?)?;
-        let (_, token) = (*self.host_dispatch.get(slot)?)?;
-        Some((direct, token))
+        *self.host_direct.get(function.index() as usize)?
+    }
+
+    /// The direct entry and token of `function` regardless of argument count,
+    /// for C-API C->C dispatch on the shared stack.
+    #[inline]
+    #[must_use]
+    pub fn host_direct_info(
+        &self,
+        function: NativeFunctionHandle,
+    ) -> Option<(crate::vm::HostDirectCallback, u64)> {
+        *self.host_direct.get(function.index() as usize)?
+    }
+
+    /// Whether a C-API `lua_call`/`lua_pcall` targeting a C closure may run
+    /// directly on the C value stack without building a temporary `CallStack`
+    /// or `HostSnapshot`: main thread, no debug hooks, not recording a trace.
+    #[inline]
+    #[must_use]
+    pub fn can_direct_c_call(&self) -> bool {
+        self.current_coroutine.is_none()
+            && self.debug_hooks.is_empty()
+            && !self.debug_hooks_installed
+            && !self.jit.trace.recording()
+    }
+
+    /// Enters a direct C->C call on the main thread, recording `function` as
+    /// the active host function and pushing a non-yieldable boundary.
+    #[inline(always)]
+    pub fn enter_direct_c_call(
+        &mut self,
+        function: NativeFunctionHandle,
+    ) -> Option<NativeFunctionHandle> {
+        let previous = self.active_host_function.replace(function);
+        if let Some(prev) = previous {
+            self.suspended_host_functions.push(prev);
+        }
+        self.host_yield_boundaries.push((None, false));
+        previous
+    }
+
+    /// Restores VM host-call state after a direct C->C call.
+    #[inline(always)]
+    pub fn leave_direct_c_call(&mut self, previous: Option<NativeFunctionHandle>) {
+        self.host_yield_boundaries.pop();
+        self.active_host_function = previous;
+        if previous.is_some() {
+            self.suspended_host_functions.pop();
+        }
     }
 
     pub(crate) fn is_host_function(&self, function: NativeFunctionHandle) -> bool {
@@ -553,8 +598,7 @@ impl Vm {
     ) -> VmResult<bool> {
         debug_assert!(self.host_call_in_fast_loop(function, count));
         let frame_index = frames.len() - 1;
-        if let Some(&Some(direct)) = self.host_direct.get(function.index() as usize)
-            && let Some(&Some((_, token))) = self.host_dispatch.get(function.index() as usize)
+        if let Some(&Some((direct, token))) = self.host_direct.get(function.index() as usize)
             && usize::from(call.a()) + usize::from(call.c())
                 <= (frames[frame_index].top - frames[frame_index].base) as usize
         {
@@ -900,42 +944,62 @@ impl Vm {
         &mut self,
         frames: &mut CallStack,
         function: NativeFunctionHandle,
+        entry: (crate::vm::HostDirectCallback, u64),
+        (start, count): (usize, usize),
+        (first, wanted): (usize, usize),
+    ) -> Result<(), RuntimeError> {
+        let index = frames.len() - 1;
+        let may_be_open = {
+            let top = &frames[index];
+            frames.open_top() as usize > top.base as usize + start
+        };
+        if may_be_open {
+            return self.call_host_direct_open(frames, function, entry, (start, count), (first, wanted));
+        }
+        let suppress_hooks = self.frames_suppress_hooks(frames);
+        let (direct, token) = entry;
+        let top = frames.at_mut(index);
+        debug_assert!(start + count <= top.registers.len());
+        debug_assert!(first + wanted <= top.registers.len());
+        let registers: *mut Value = top.registers.as_mut_ptr();
+        // SAFETY: inside the window, checked by the caller; no open upvalue
+        // names these slots, and the heap buffer stays put while parked.
+        #[allow(unsafe_code)]
+        let arguments: *const Value = unsafe { registers.add(start) };
+        #[allow(unsafe_code)]
+        self.run_parked_host_storing(
+            frames,
+            None,
+            function,
+            |vm| unsafe { direct(vm, token, arguments, count, registers.add(first), wanted) },
+            (false, suppress_hooks),
+            first..first + wanted,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_host_direct_open(
+        &mut self,
+        frames: &mut CallStack,
+        function: NativeFunctionHandle,
         (direct, token): (crate::vm::HostDirectCallback, u64),
         (start, count): (usize, usize),
         (first, wanted): (usize, usize),
     ) -> Result<(), RuntimeError> {
         let suppress_hooks = self.frames_suppress_hooks(frames);
         let index = frames.len() - 1;
-        let may_be_open = {
-            let top = &frames[index];
-            frames.open_top() as usize > top.base as usize + start
-        };
         let top = frames.at_mut(index);
         debug_assert!(start + count <= top.registers.len());
         debug_assert!(first + wanted <= top.registers.len());
-        // As in `call_host_in_registers`: arguments an open cell may name
-        // are copied, since Lua code the callback runs may assign them.
-        let held: Option<[Value; HOST_FAST_ARGUMENTS]> = may_be_open.then(|| {
-            std::array::from_fn(|i| {
-                top.registers[start..start + count]
-                    .get(i)
-                    .cloned()
-                    .unwrap_or(Value::Nil)
-            })
+        let held: [Value; HOST_FAST_ARGUMENTS] = std::array::from_fn(|i| {
+            top.registers[start..start + count]
+                .get(i)
+                .cloned()
+                .unwrap_or(Value::Nil)
         });
         let registers: *mut Value = top.registers.as_mut_ptr();
-        let arguments: *const Value = match &held {
-            Some(held) => held.as_ptr(),
-            // SAFETY: inside the window, checked by the caller.
-            #[allow(unsafe_code)]
-            None => unsafe { registers.add(start) },
-        };
-        // SAFETY: the registers live in the value stack's heap buffer, which
-        // stays where it is while the stack is parked, and nothing writes
-        // them meanwhile (see `call_host_in_registers`). The callback reads
-        // the arguments before it runs anything and stores the results
-        // after its last call into the VM, as its contract says, so neither
-        // range is in use while the other is written.
+        let arguments: *const Value = held.as_ptr();
         #[allow(unsafe_code)]
         self.run_parked_host_storing(
             frames,
@@ -1051,10 +1115,11 @@ impl Vm {
         let snapshot = self.host_snapshots.pop().expect("host snapshot exists");
         // A debugger that edited a local of a parked frame edited the
         // snapshot: copy its writes back before any caller writes results
-        // or unwinds, including callbacks that fail or yield. Local result
-        // assignments then win in the usual way when their destination is
-        // itself captured.
-        if let Some(locals) = snapshot.built_local_frames() {
+        // or unwinds, including callbacks that fail or yield. Skip drop glue
+        // altogether when nothing materialized the snapshot (the common case).
+        if let Some(snapshot) = snapshot.into_built()
+            && let Some(locals) = snapshot.built_local_frames()
+        {
             // A callback that failed or yielded stored nothing.
             let stored = if result.is_ok() { stored } else { 0..0 };
             // The two parallel frame stacks are indexed by the same
@@ -1098,6 +1163,68 @@ impl Vm {
         let result = self.call_value(function, arguments);
         self.debug_hook_depth = previous;
         result
+    }
+
+    /// [`Self::call_value`] taking borrowed `arguments` and leaving its results
+    /// in the VM's reusable host-return buffer (read via
+    /// [`Self::drain_host_returned_into`]), avoiding per-call `Vec` allocations
+    /// for fixed-parameter Lua closures.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::call_value`].
+    pub fn call_value_to_host_buf(
+        &mut self,
+        function: Value,
+        arguments: &[Value],
+    ) -> VmResult<()> {
+        if let Value::Closure(handle) = function
+            && let Some(parts) = self.runtime.closure_call_parts(handle)
+            && !parts.chunk.is_vararg
+            && parts.chunk.arg_register.is_none()
+        {
+            let mut frames = self.spare_host_stacks.pop().unwrap_or_default();
+            // SAFETY: `parts` are `handle`'s own, and the record roots `handle`
+            // while it is live.
+            #[allow(unsafe_code)]
+            unsafe {
+                frames.push_host_activation_slice(
+                    parts.chunk,
+                    parts.cells,
+                    parts.environment,
+                    handle,
+                    arguments,
+                );
+            }
+            return self.run_pushed_to_host_buf(frames);
+        }
+        let values = self.call_value(function, arguments.to_vec())?;
+        self.host_returned = values;
+        Ok(())
+    }
+
+    /// Moves the results left by [`Self::call_value_to_host_buf`] into `out`
+    /// (truncating or nil-padding to `wanted` when `Some`), keeping the
+    /// internal buffer's allocation for the next call.
+    #[inline]
+    pub fn drain_host_returned_into(&mut self, out: &mut Vec<Value>, wanted: Option<usize>) {
+        match wanted {
+            Some(wanted) => {
+                let take = self.host_returned.len().min(wanted);
+                out.reserve(wanted);
+                for value in self.host_returned.drain(..take) {
+                    out.push(value);
+                }
+                if take < wanted {
+                    out.resize(out.len() + (wanted - take), Value::Nil);
+                }
+                self.host_returned.clear();
+            }
+            None => {
+                out.reserve(self.host_returned.len());
+                out.extend(self.host_returned.drain(..));
+            }
+        }
     }
 
     /// Calls a Lua or native value. A host callback may call this again on

@@ -115,6 +115,18 @@ impl HostSnapshot {
     pub(crate) fn built_local_frames(&self) -> Option<&[HostLocalFrame]> {
         self.locals.get().map(Vec::as_slice)
     }
+
+    /// Consumes the snapshot without running `Vec` drop glue when neither
+    /// debug nor local snapshots were materialized (the common case).
+    #[inline(always)]
+    pub(crate) fn into_built(self) -> Option<Self> {
+        if self.debug.get().is_none() && self.locals.get().is_none() {
+            std::mem::forget(self);
+            None
+        } else {
+            Some(self)
+        }
+    }
 }
 
 pub(crate) struct HostLocalFrame {

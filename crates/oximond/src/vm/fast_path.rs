@@ -5456,7 +5456,19 @@ impl Vm {
         {
             return Ok(Some(FastExit::Fallback));
         }
-        let values = stack.values()[base + a..base + a + count].to_vec();
+        let mut values = std::mem::take(&mut self.host_returned);
+        values.clear();
+        let src = &stack.values()[base + a..base + a + count];
+        values.reserve(src.len());
+        for value in src {
+            if matches!(value, Value::String(_)) {
+                values.push(value.clone());
+            } else {
+                // SAFETY: non-string values own no heap data.
+                #[allow(unsafe_code)]
+                values.push(unsafe { std::ptr::read(value) });
+            }
+        }
         self.close_top_frame_upvalues(stack);
         stack.discard_top();
         if self.runtime.allocation_serial() != self.gc_observed_allocation_serial

@@ -307,6 +307,9 @@ pub(crate) enum ActivationArguments {
     /// Owned arguments, as a call through `dispatch_call_value` holds them.
     /// The first `parameter_count` fill the parameters; the rest are dropped.
     Values(Vec<Value>),
+    /// Borrowed arguments from a host stack slice; copied into the parameters
+    /// without allocating a `Vec`.
+    Slice(*const Value, usize),
     /// Two operands, as a binary metamethod receives them.
     Pair(Value, Value),
     /// Three operands, as a `__newindex` metamethod receives them.
@@ -518,7 +521,7 @@ impl CallStack {
         if self.live != 0 || !self.open.is_empty() {
             return None;
         }
-        self.drop_retired_slow();
+        self.drop_retired();
         self.open_top = 0;
         Some(self)
     }
@@ -786,6 +789,15 @@ impl CallStack {
                 let copied = values.len().min(parameters);
                 for (slot, value) in window[..copied].iter_mut().zip(values) {
                     set_register(slot, value);
+                }
+                copied
+            }
+            ActivationArguments::Slice(ptr, len) => {
+                let copied = len.min(parameters);
+                // SAFETY: caller guarantees `ptr` is valid for `len` initialized values.
+                let slice = unsafe { std::slice::from_raw_parts(ptr, copied) };
+                for (slot, argument) in window[..copied].iter_mut().zip(slice) {
+                    store_clone(slot, argument);
                 }
                 copied
             }
@@ -3553,6 +3565,36 @@ impl CallStack {
                 closure,
                 HostEntry,
                 ActivationArguments::Values(arguments),
+            );
+        }
+    }
+
+    /// [`Self::push_host_activation`] reading borrowed arguments directly from
+    /// a slice without a heap `Vec`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::push_activation`].
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn push_host_activation_slice(
+        &mut self,
+        chunk: &Arc<Chunk>,
+        cells: &ClosureCells,
+        environment: TableHandle,
+        closure: ClosureHandle,
+        arguments: &[Value],
+    ) {
+        self.drop_retired();
+        // SAFETY: forwarded from this function's contract; `arguments` is valid
+        // for the duration of `push_activation_as`.
+        unsafe {
+            self.push_activation_as(
+                chunk,
+                cells,
+                environment,
+                closure,
+                HostEntry,
+                ActivationArguments::Slice(arguments.as_ptr(), arguments.len()),
             );
         }
     }
