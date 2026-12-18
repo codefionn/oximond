@@ -142,8 +142,18 @@ fn call(
     let frame_index = frames.len() - 1;
     let mut objects: Objects = [None, None, None];
     // What the trace reads from cells closed at entry holds after a call that
-    // wrote no cell.
+    // wrote no cell; what it reads from tables holds after a call that wrote
+    // no table (and per-table versions skip untouched tables when one was written).
     let cell_writes = vm.runtime.cell_writes();
+    let table_writes = vm.runtime.table_writes();
+    let tables_cap = vm.runtime.tables_capacity();
+    let cells_cap = vm.runtime.cells_capacity();
+    let root_env = tables
+        .resume
+        .as_ref()
+        .and_then(|state| state.host.as_ref())
+        .map(|host| frames[host.frame_index].environment);
+    let env_version = root_env.and_then(|env| vm.runtime.table_version(env));
     let mut words_out = match vm.host_call_for_trace(frames, frame_index, pc, |values, tail| {
         fits(values, tail, shape, &mut objects)
     }) {
@@ -158,17 +168,32 @@ fn call(
         TraceHostCall::Missed => return 1,
     };
     let cells_written = vm.runtime.cell_writes() != cell_writes;
+    let cells_changed = cells_written || vm.runtime.cells_capacity() != cells_cap;
+    let table_delta = vm.runtime.table_writes().wrapping_sub(table_writes);
+    let tables_written = table_delta != 0;
+    let tables_moved = vm.runtime.tables_capacity() != tables_cap;
+    let gc_partial = vm.runtime.gc_partial_table_active();
+    let version_safe = !tables_moved && !gc_partial && table_delta < u64::from(u32::MAX);
+    let env_unchanged = !tables_written
+        || (version_safe
+            && root_env.is_some_and(|env| {
+                vm.runtime.table_version(env) == env_version
+                    && vm.runtime.table_has_no_metatable(env)
+            }));
     // The call may have run any Lua code. The tables the run's bindings name
     // must still be the same, and so must the cells it read. The tables and
     // strings it gave get lanes of the run's bank, which roots them until
     // the run ends: nothing else names them but the frame's registers, which
     // the trace overwrites.
-    let holds = tables.refresh_bindings(words)
+    let bindings_ok =
+        (!tables_written && !tables_moved && !gc_partial) || tables.refresh_bindings(words, version_safe);
+    let holds = bindings_ok
         // SAFETY: `vm` is not used again before it is made again.
         && tables.externals_hold(
             unsafe { lent_frames(frames_address) },
             &written,
             cells_written,
+            env_unchanged,
         )
         && (!objects_given || give_lanes(tables, &objects, &mut words_out));
     if !holds {
@@ -182,8 +207,12 @@ fn call(
         return 1;
     }
     // The rows of the tables it met by lane name slots the call may have
-    // moved, and the tables it gave have none yet.
-    tables.refill_rows_in_use(area);
+    // moved, and the tables it gave have none yet. When no table or cell
+    // changed, no arena moved, and no partial GC trace is active, every
+    // existing row stands as it was.
+    if tables_written || tables_moved || cells_changed || gc_partial {
+        tables.refill_rows_in_use(area, version_safe, cells_changed);
+    }
     if objects_given {
         for (word, object) in words_out.iter().zip(&objects) {
             if matches!(object, Some(Value::Table(_))) {

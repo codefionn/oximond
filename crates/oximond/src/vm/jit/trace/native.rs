@@ -9398,6 +9398,9 @@ impl TracePolicy {
                     ) && upvalue_cell(&frame, runtime, bank, slot)
                         .is_some_and(|cell| runtime.cell_open_slot(cell).is_none())
                 });
+            let has_non_global_checks = checks
+                .iter()
+                .any(|(_, slot)| !matches!(slot, ExternalSlot::Global(_)));
             ResumeHost {
                 vm: *resume_vm,
                 frames: frames_at as usize,
@@ -9405,6 +9408,7 @@ impl TracePolicy {
                 restores: (trace.restores.as_ptr(), trace.restores.len()),
                 area_len: trace.compiled.exit_area_len(),
                 checks,
+                has_non_global_checks,
                 closed_cells,
                 written,
                 captured: trace
@@ -9442,6 +9446,8 @@ impl TracePolicy {
                     Vec::new()
                 },
                 many_upvalues: trace.many_upvalues,
+                row_versions: Vec::new(),
+                binding_versions: Vec::new(),
             }
         });
         let mut returned_shapes = None;
@@ -9506,6 +9512,9 @@ impl TracePolicy {
             tables.populate_index(makes_tables);
             tables.closures = closures;
             tables.resume = resume_host.map(|host| Box::new(ResumeState::new(Some(host))));
+            if tables.resume.is_some() {
+                tables.record_binding_versions();
+            }
             tables.fresh_lanes = function;
             tables.host.shapes = shapes;
             if !function {
@@ -11164,6 +11173,8 @@ pub(super) struct ResumeHost {
     /// each: the coroutine may have written them, which the helper checks
     /// with [`RunTables::externals_hold`].
     pub(super) checks: Vec<(usize, ExternalSlot)>,
+    /// Whether `checks` contains any slot other than `ExternalSlot::Global`.
+    pub(super) has_non_global_checks: bool,
     /// The upvalues among those reads whose cells were closed when the run
     /// began. A call after which [`Runtime::cell_writes`] stands where it
     /// stood wrote none of them, and the helper leaves them unchecked.
@@ -11194,6 +11205,12 @@ pub(super) struct ResumeHost {
     /// The cells entry checked the aliases and upvalues against: a call
     /// after which they still stand needs neither check again.
     pub(super) cells_seen: CellsMemo,
+    /// Per-lane `(table, version)` recorded when each table row was filled or
+    /// verified, so `row_holds` skips unchanged tables in O(1).
+    pub(super) row_versions: Vec<Option<(TableHandle, u32)>>,
+    /// Per-binding `table.version` recorded at entry or last refresh, so
+    /// `refresh_bindings` skips unchanged single-table bindings in O(1).
+    pub(super) binding_versions: Vec<Option<u32>>,
 }
 
 /// How many tables a run of a trace that makes tables may make before it
@@ -11410,6 +11427,13 @@ pub(super) struct RunTables<'a> {
     /// Whether `layout_seen` moved before the refill under way, whose rows
     /// are then checked against their tables' entries ([`Self::refill_rows`]).
     layout_moved: bool,
+    /// Whether per-table `u32` versions cannot have wrapped during the call
+    /// under refill, the tables arena did not reallocate, and no partial major
+    /// GC table trace is active.
+    version_safe: bool,
+    /// Whether any cell was written or the cells arena reallocated during the
+    /// call under refill.
+    cells_changed: bool,
     /// Which bindings of the run resolve an array part, for the table set
     /// entry.
     arrays: &'a [bool],
@@ -11783,6 +11807,8 @@ impl<'a> RunTables<'a> {
             space: std::ptr::null_mut(),
             layout_seen: crate::runtime::table_key_layout(),
             layout_moved: false,
+            version_safe: false,
+            cells_changed: true,
             arrays: &[],
             cursor_lane: None,
             cursor: crate::runtime::NativeCursor::default(),
@@ -12354,20 +12380,20 @@ impl<'a> RunTables<'a> {
         frames: &mut CallStack,
         written: &[Option<TraceInputSlot>],
         cells_written: bool,
+        env_unchanged: bool,
     ) -> bool {
         let Some(host) = self.resume.as_ref().and_then(|state| state.host.as_ref()) else {
             return true;
         };
         let writes = !host.written.is_empty() || !host.captured_written.is_empty();
-        let closed = if cells_written {
-            host.closed_cells.as_slice()
-        } else {
-            &[]
-        };
-        let quiet = host.checks.is_empty() && host.captured.is_empty() && closed.is_empty();
+        let captured_written_empty = host.captured_written.is_empty();
         // What the trace writes holds what memory held when the call began,
-        // the trace's own values.
-        if writes && self.written_externals(frames) != written {
+        // the trace's own values. When neither globals nor cells changed and
+        // no captured local is written, memory holds the same values.
+        if writes
+            && !(env_unchanged && !cells_written && captured_written_empty)
+            && self.written_externals(frames) != written
+        {
             return false;
         }
         // A call that replaced a closure's cell may have parted two names the
@@ -12375,39 +12401,52 @@ impl<'a> RunTables<'a> {
         if cells_written && !self.cells_stand(frames) {
             return false;
         }
-        if quiet {
-            return true;
-        }
         let Some(host) = self.resume.as_ref().and_then(|state| state.host.as_ref()) else {
             return true;
         };
-        // A global is read straight from its table and compared with what the
-        // run entered with, which is most of what a trace reads from outside.
-        let global = |constant: &u32| {
-            let frame = &frames[host.frame_index];
-            let Some(Constant::String(name)) =
-                frame.chunk.constants.get(usize::try_from(*constant).ok()?)
-            else {
-                return None;
-            };
-            Some(self.runtime().table_get_string_ref(frame.environment, name))
+        let closed = if cells_written {
+            host.closed_cells.as_slice()
+        } else {
+            &[]
         };
-        let mut others = false;
-        for (input, slot) in &host.checks {
-            let ExternalSlot::Global(constant) = slot else {
-                others = true;
-                continue;
+        if env_unchanged {
+            if !host.has_non_global_checks && host.captured.is_empty() && closed.is_empty() {
+                return true;
+            }
+        } else {
+            let quiet = host.checks.is_empty() && host.captured.is_empty() && closed.is_empty();
+            if quiet {
+                return true;
+            }
+            // A global is read straight from its table and compared with what the
+            // run entered with, which is most of what a trace reads from outside.
+            let global = |constant: &u32| {
+                let frame = &frames[host.frame_index];
+                let Some(Constant::String(name)) =
+                    frame.chunk.constants.get(usize::try_from(*constant).ok()?)
+                else {
+                    return None;
+                };
+                Some(self.runtime().table_get_string_ref(frame.environment, name))
             };
-            let held = self.inputs.get(*input);
-            let holds = match global(constant) {
-                Some(Some(value)) => {
-                    held.is_some_and(|held| input_slot_holds(value, held, self.bank()))
+            for (input, slot) in &host.checks {
+                let ExternalSlot::Global(constant) = slot else {
+                    continue;
+                };
+                let held = self.inputs.get(*input);
+                let holds = match global(constant) {
+                    Some(Some(value)) => {
+                        held.is_some_and(|held| input_slot_holds(value, held, self.bank()))
+                    }
+                    // No constant or no present raw value: no input type accepts it.
+                    _ => held == Some(&TraceInputSlot::other()),
+                };
+                if !holds {
+                    return false;
                 }
-                // No constant or no present raw value: no input type accepts it.
-                _ => held == Some(&TraceInputSlot::other()),
-            };
-            if !holds {
-                return false;
+            }
+            if !host.has_non_global_checks && host.captured.is_empty() && closed.is_empty() {
+                return true;
             }
         }
         let closed = if cells_written {
@@ -12415,9 +12454,6 @@ impl<'a> RunTables<'a> {
         } else {
             &[]
         };
-        if !others && host.captured.is_empty() && closed.is_empty() {
-            return true;
-        }
         // Each value is compared with the lane its input names: no search of
         // the bank, which holds every object the run has met.
         let frame = frames.at_mut(host.frame_index);
@@ -12566,7 +12602,7 @@ impl<'a> RunTables<'a> {
     /// table's keys (it made a table, say) leaves the rows of the other
     /// tables standing too, each slot checked against its table's entries.
     #[allow(unsafe_code)]
-    pub(super) fn refill_rows(&mut self) {
+    pub(super) fn refill_rows(&mut self, version_safe: bool, cells_changed: bool) {
         if self.space.is_null() {
             return;
         }
@@ -12576,6 +12612,8 @@ impl<'a> RunTables<'a> {
         let space = unsafe { &mut *self.space };
         let lanes = self.bank().len();
         self.layout_moved = crate::runtime::table_key_layout() != self.layout_seen;
+        self.version_safe = version_safe;
+        self.cells_changed = cells_changed;
         space.refill(lanes, self);
         // Every row is now one of the tables as they stand.
         self.layout_seen = crate::runtime::table_key_layout();
@@ -12601,13 +12639,18 @@ impl<'a> RunTables<'a> {
     /// mostly dead by the next call: filling all of their rows each time is
     /// the cost of the call over again.
     #[allow(unsafe_code)]
-    pub(super) fn refill_rows_in_use(&mut self, area: *const i64) {
+    pub(super) fn refill_rows_in_use(
+        &mut self,
+        area: *const i64,
+        version_safe: bool,
+        cells_changed: bool,
+    ) {
         if self.space.is_null() {
             return;
         }
         // A run that made no table has no row to leave.
         if self.host.made.is_empty() {
-            self.refill_rows();
+            self.refill_rows(version_safe, cells_changed);
             return;
         }
         let area_len = self
@@ -12638,7 +12681,26 @@ impl<'a> RunTables<'a> {
                 unsafe { *self.rows.0.add(lane) = false };
             }
         }
-        self.refill_rows();
+        self.refill_rows(version_safe, cells_changed);
+    }
+
+    /// Snapshots each single-table binding's current `Table::version` on
+    /// `ResumeHost::binding_versions` at trace entry.
+    fn record_binding_versions(&mut self) {
+        let count = self.kinds.len().min(self.plans.len());
+        if count == 0 {
+            return;
+        }
+        let mut versions = Vec::with_capacity(count);
+        for index in 0..count {
+            let version = self
+                .bound_table(index)
+                .and_then(|table| self.runtime().table_version(table));
+            versions.push(version);
+        }
+        if let Some(host) = self.resume.as_mut().and_then(|state| state.host.as_mut()) {
+            host.binding_versions = versions;
+        }
     }
 
     /// Rewrites the words of every array, length and header binding of the
@@ -12649,7 +12711,11 @@ impl<'a> RunTables<'a> {
     /// the run's binding slots, one per binding. Returns whether every binding
     /// still holds; the run then must not go on.
     #[allow(unsafe_code)]
-    pub(super) fn refresh_bindings(&mut self, words: *mut TraceInputSlot) -> bool {
+    pub(super) fn refresh_bindings(
+        &mut self,
+        words: *mut TraceInputSlot,
+        version_safe: bool,
+    ) -> bool {
         use crate::jit_ir::trace::BindingKind;
         let count = self.kinds.len().min(self.plans.len());
         if words.is_null() || count == 0 {
@@ -12660,6 +12726,31 @@ impl<'a> RunTables<'a> {
         let mut counted: Vec<TableHandle> = Vec::new();
         let kinds = self.kinds;
         for index in 0..count {
+            let single_table = matches!(
+                kinds[index].kind,
+                BindingKind::Array { .. }
+                    | BindingKind::Length { .. }
+                    | BindingKind::Header { .. }
+                    | BindingKind::Hash
+                    | BindingKind::NoMetatable
+                    | BindingKind::Field { depth: 0, .. }
+                    | BindingKind::Callee { depth: 0, .. }
+                    | BindingKind::StringField { depth: 0, .. }
+            );
+            if version_safe && single_table {
+                if let Some(table) = self.bound_table(index)
+                    && let Some(current) = self.runtime().table_version(table)
+                {
+                    let seen = self
+                        .resume
+                        .as_ref()
+                        .and_then(|state| state.host.as_ref())
+                        .and_then(|host| host.binding_versions.get(index).copied().flatten());
+                    if seen == Some(current) {
+                        continue;
+                    }
+                }
+            }
             match kinds[index].kind {
                 BindingKind::Array { .. } => {
                     let Some(table) = self.bound_table(index) else {
@@ -12772,6 +12863,14 @@ impl<'a> RunTables<'a> {
                     return false;
                 }
                 _ => {}
+            }
+            if single_table
+                && let Some(table) = self.bound_table(index)
+                && let Some(current) = self.runtime().table_version(table)
+                && let Some(host) = self.resume.as_mut().and_then(|state| state.host.as_mut())
+                && let Some(slot) = host.binding_versions.get_mut(index)
+            {
+                *slot = Some(current);
             }
         }
         for table in counted {
@@ -12958,7 +13057,21 @@ impl RunTables<'_> {
     /// offsets, once the slots are checked for the types the fields must hold.
     /// A loop over records meets many tables of one shape, and this skips the
     /// lookup of every key for each.
-    fn fill_table_row(&mut self, table: TableHandle, row: &mut [usize]) {
+    #[inline]
+    fn record_row_version(&mut self, lane: usize, table: TableHandle) {
+        if self.resume.is_some()
+            && let Some(version) = self.runtime().table_version(table)
+            && let Some(host) = self.resume.as_mut().and_then(|state| state.host.as_mut())
+        {
+            if host.row_versions.len() <= lane {
+                host.row_versions.resize(lane + 1, None);
+            }
+            host.row_versions[lane] = Some((table, version));
+        }
+    }
+
+    fn fill_table_row(&mut self, lane: usize, table: TableHandle, row: &mut [usize]) {
+        self.record_row_version(lane, table);
         let stride = ROW_MEMO_HEADER + self.fields.len();
         // A function trace meets a table once per call, mostly of a few
         // shapes with different keys (the nodes of a tree), whose rows the
@@ -13271,7 +13384,7 @@ impl TraceTables for RunTables<'_> {
             if fields < row.len() {
                 row[fields..].fill(0);
             }
-            self.fill_table_row(*table, &mut row[..fields]);
+            self.fill_table_row(lane, *table, &mut row[..fields]);
         });
         self.index_ready(place);
         i64::try_from(lane).ok()
@@ -13315,7 +13428,7 @@ impl TraceTables for RunTables<'_> {
                 if fields < row.len() {
                     row[fields..].fill(0);
                 }
-                self.fill_table_row(*table, &mut row[..fields]);
+                self.fill_table_row(lane, *table, &mut row[..fields]);
             },
         );
         i64::try_from(lane).ok()
@@ -13334,39 +13447,76 @@ impl TraceTables for RunTables<'_> {
         {
             return false;
         }
-        let Some(Value::Table(table)) = self.bank().get(lane) else {
-            return false;
-        };
-        let table = *table;
-        let fields = self.fields.len().min(row.len());
-        // The words past the fields are zero, as the fill left them.
-        let holds = self.runtime().table_native_row_holds(
-            table,
-            self.fields,
-            &row[..fields],
-            self.meta_field,
-            self.layout_moved,
-        );
-        #[cfg(debug_assertions)]
-        if holds {
-            let mut fresh = vec![0; fields];
-            let ok = self.runtime().table_native_row(
-                table,
-                self.fields,
-                self.hints(),
-                &mut fresh,
-                self.meta_field,
-            );
-            debug_assert!(
-                ok.is_ok()
-                    && fresh
-                        .iter()
-                        .zip(&row[..fields])
-                        .all(|(fresh, kept)| fresh == kept || *kept == 0),
-                "a kept row is one a fill gives, or zero where it is not"
-            );
+        match self.bank().get(lane) {
+            Some(Value::Table(table)) => {
+                let table = *table;
+                if self.version_safe
+                    && let Some(version) = self.runtime().table_version(table)
+                    && self
+                        .resume
+                        .as_ref()
+                        .and_then(|state| state.host.as_ref())
+                        .and_then(|host| host.row_versions.get(lane).copied().flatten())
+                        == Some((table, version))
+                {
+                    #[cfg(debug_assertions)]
+                    {
+                        let fields = self.fields.len().min(row.len());
+                        let mut fresh = vec![0; fields];
+                        let ok = self.runtime().table_native_row(
+                            table,
+                            self.fields,
+                            self.hints(),
+                            &mut fresh,
+                            self.meta_field,
+                        );
+                        debug_assert!(
+                            ok.is_ok()
+                                && fresh
+                                    .iter()
+                                    .zip(&row[..fields])
+                                    .all(|(fresh, kept)| fresh == kept || *kept == 0),
+                            "a version-kept row is one a fill gives, or zero where it is not"
+                        );
+                    }
+                    return true;
+                }
+                let fields = self.fields.len().min(row.len());
+                // The words past the fields are zero, as the fill left them.
+                let holds = self.runtime().table_native_row_holds(
+                    table,
+                    self.fields,
+                    &row[..fields],
+                    self.meta_field,
+                    self.layout_moved,
+                );
+                if holds {
+                    self.record_row_version(lane, table);
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut fresh = vec![0; fields];
+                        let ok = self.runtime().table_native_row(
+                            table,
+                            self.fields,
+                            self.hints(),
+                            &mut fresh,
+                            self.meta_field,
+                        );
+                        debug_assert!(
+                            ok.is_ok()
+                                && fresh
+                                    .iter()
+                                    .zip(&row[..fields])
+                                    .all(|(fresh, kept)| fresh == kept || *kept == 0),
+                            "a kept row is one a fill gives, or zero where it is not"
+                        );
+                    }
+                }
+                holds
+            }
+            Some(Value::Closure(_)) if !self.cells_changed => true,
+            _ => false,
         }
-        holds
     }
 
     fn row(&mut self, lane: usize, row: &mut [usize]) {
@@ -13381,7 +13531,7 @@ impl TraceTables for RunTables<'_> {
                     row[fields..].fill(0);
                 }
                 let table = *table;
-                self.fill_table_row(table, &mut row[..fields]);
+                self.fill_table_row(lane, table, &mut row[..fields]);
             }
             // A closure's row: its prototype, and where each of its first
             // cells keeps its value, which stays put for the run.

@@ -152,6 +152,9 @@ pub struct Runtime {
     /// How many times a closure's cell was replaced or a cell reopened
     /// ([`Self::cell_rebinds`]).
     pub(crate) cell_rebinds: u64,
+    /// How many times any table's entries, array layout/border, metatable,
+    /// readonly or watched flag changed ([`Self::table_writes`]).
+    pub(crate) table_writes: u64,
     pub(crate) upvalue_identities: BTreeMap<CellHandle, UserdataHandle>,
     pub(crate) files: Arena<RuntimeFile>,
     pub(crate) userdatas: Arena<Userdata>,
@@ -399,6 +402,7 @@ impl Default for Runtime {
             cells: Arena::default(),
             cell_writes: 0,
             cell_rebinds: 0,
+            table_writes: 0,
             upvalue_identities: BTreeMap::new(),
             files: Arena::default(),
             userdatas: Arena::default(),

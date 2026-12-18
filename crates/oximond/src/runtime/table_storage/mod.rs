@@ -83,6 +83,11 @@ pub(crate) struct Table {
     /// they never make an absent key present. Atomic only so that the
     /// collector's marking threads may share the arena.
     pub(crate) absent_metamethods: std::sync::atomic::AtomicU8,
+    /// Monotonic per-table mutation counter, bumped with `Runtime::table_writes`
+    /// whenever entries, array layout/border, metatable, readonly or watched
+    /// change. Fits in the padding after `absent_metamethods` so `Table` stays
+    /// the same size.
+    pub(crate) version: u32,
     /// The array slots a remembered table received young stores into since
     /// the last minor collection. Valid only while the table is touched.
     pub(crate) gc_dirty: GcSlotRange,
@@ -232,6 +237,7 @@ impl Table {
             (&raw mut (*table).readonly).write(false);
             (&raw mut (*table).watched).write(false);
             (&raw mut (*table).absent_metamethods).write(std::sync::atomic::AtomicU8::new(0));
+            (&raw mut (*table).version).write(0);
             (&raw mut (*table).gc_dirty).write(GcSlotRange::EMPTY);
             (&raw mut (*table).gc_carry).write(GcSlotRange::EMPTY);
         }

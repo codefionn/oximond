@@ -167,8 +167,12 @@ impl Runtime {
         }
         let (target, pin, watch, count) = self.record_chain(metatable, key);
         for handle in &watch[..count] {
-            if let Some(table) = self.tables.get_mut(handle.0) {
+            if let Some(table) = self.tables.get_mut(handle.0)
+                && !table.watched
+            {
                 table.watched = true;
+                table.version = table.version.wrapping_add(1);
+                self.table_writes = self.table_writes.wrapping_add(1);
             }
         }
         self.inherit_cache[index] = InheritEntry {

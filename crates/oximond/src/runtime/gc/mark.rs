@@ -309,6 +309,8 @@ impl Runtime {
             let Some(table) = self.tables.get_mut(handle.0) else {
                 continue;
             };
+            table.version = table.version.wrapping_add(1);
+            self.table_writes = self.table_writes.wrapping_add(1);
             if table.watched {
                 self.inherit_epoch += 1;
             }

@@ -218,8 +218,8 @@ fn resume_call<const VALUES: usize, const KINDS: usize>(
         // again below: `tables` reaches the runtime and the bank, which are
         // inside the VM, and it makes its own references to them.
         unchanged
-            || (tables.refresh_bindings(words)
-                && tables.externals_hold(unsafe { lent_frames(frames_address) }, &[], true))
+            || (tables.refresh_bindings(words, false)
+                && tables.externals_hold(unsafe { lent_frames(frames_address) }, &[], true, false))
     });
     // SAFETY: the uses of `tables` are over, and nothing else holds the VM.
     let vm = unsafe { lent_vm(vm_address) };

@@ -94,8 +94,12 @@ impl Runtime {
         if self.operator_cache.is_empty() {
             self.operator_cache = vec![OperatorEntry::default(); OPERATOR_EVENTS * WAYS];
         }
-        if let Some(table) = self.tables.get_mut(metatable.0) {
+        if let Some(table) = self.tables.get_mut(metatable.0)
+            && !table.watched
+        {
             table.watched = true;
+            table.version = table.version.wrapping_add(1);
+            self.table_writes = self.table_writes.wrapping_add(1);
         }
         self.operator_cache[entry_index(metatable, event)] = OperatorEntry {
             epoch: self.inherit_epoch,

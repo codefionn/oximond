@@ -534,6 +534,8 @@ impl Runtime {
             Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {
                 // SAFETY: neither value is a string, so both own no heap data.
                 unsafe { copy_value_words(slot, source) };
+                target.version = target.version.wrapping_add(1);
+                self.table_writes = self.table_writes.wrapping_add(1);
                 SiteStore::Overwrote
             }
             Value::Nil
@@ -547,6 +549,8 @@ impl Runtime {
                 // SAFETY: the slot is nil and the source a scalar: neither
                 // owns heap data.
                 unsafe { copy_value_words(slot, source) };
+                target.version = target.version.wrapping_add(1);
+                self.table_writes = self.table_writes.wrapping_add(1);
                 self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
                 SiteStore::Added
             }
@@ -634,6 +638,8 @@ impl Runtime {
             // SAFETY: neither value is a string, so both own no heap data.
             unsafe { copy_value_words(slot, source) };
         }
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
         if added {
             self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
         }
@@ -692,6 +698,8 @@ impl Runtime {
         let value = source.clone();
         let barrier_value = value_gc_reference(&value);
         *slot = value;
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
         self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
         if let Some(reference) = barrier_value
             && (self.incremental_gc.is_some() || self.tables.is_old(table.0))
@@ -1234,7 +1242,7 @@ impl Runtime {
         key: &Value,
         kind: NativeSlotKind,
     ) -> RuntimeResult<Option<NativeValueSlot>> {
-        let target = self.table_mut(table)?;
+        let target = self.table_mut_no_version(table)?;
         // A native store of a table over a table could replace an `__index`
         // behind the inherited-read caches' back, so a trace gets no such
         // slot of a table they depend on.
@@ -1293,7 +1301,7 @@ impl Runtime {
     /// Does what [`Self::table_native_row`] does to the table's caches, so
     /// that the caller may use a row it kept instead of asking for one.
     pub fn table_native_row_token(&mut self, table: TableHandle) -> Option<NativeRowToken> {
-        let target = self.table_mut(table).ok()?;
+        let target = self.table_mut_no_version(table).ok()?;
         if target.readonly {
             return None;
         }
@@ -1336,7 +1344,7 @@ impl Runtime {
             "one hint and one output slot per key"
         );
         let out = &mut out[..wanted.len()];
-        let target = self.table_mut(table)?;
+        let target = self.table_mut_no_version(table)?;
         if target.readonly {
             out.fill(0);
             return Ok(());
@@ -1394,7 +1402,7 @@ impl Runtime {
         words: NativeRowWords,
         moved: bool,
     ) -> bool {
-        let Ok(target) = self.table_mut(table) else {
+        let Ok(target) = self.table_mut_no_version(table) else {
             return false;
         };
         let hashed = target.entries.is_indexed();
@@ -2089,6 +2097,8 @@ impl Runtime {
         {
             return false;
         }
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
         // The charge of a new key, as [`Self::table_set`] makes it.
         self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
         self.gc_barrier_value(Some(GcReference::Table(table)), value);
@@ -2110,7 +2120,10 @@ impl Runtime {
     /// The caller overwrites all of them before the table can be read.
     pub fn table_prefill_array(&mut self, table: TableHandle, count: usize) -> Option<usize> {
         let target = self.tables.get_mut(table.0)?;
-        target.prefill_array(count)
+        let ptr = target.prefill_array(count)?;
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
+        Some(ptr)
     }
 
     /// Charges the collector for `fields` fields of shaped tables that native
@@ -2217,6 +2230,8 @@ impl Runtime {
         if !target.append_scalar_in_place(value) {
             return false;
         }
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
         // `gc_charge` of one value. The counts are bytes allocated and
         // allocations made, which no program brings near the top of a
         // 64-bit word, so they add without the saturation and its branches.
@@ -2273,6 +2288,8 @@ impl Runtime {
         };
         match target.set_dense_scalar_at(index, value) {
             Some(allocated) => {
+                target.version = target.version.wrapping_add(1);
+                self.table_writes = self.table_writes.wrapping_add(1);
                 self.gc_charge(allocated);
                 true
             }
@@ -2320,6 +2337,8 @@ impl Runtime {
             }
             return match target.set_dense_scalar_at(offset as usize + 1, value) {
                 Some(allocated) => {
+                    target.version = target.version.wrapping_add(1);
+                    self.table_writes = self.table_writes.wrapping_add(1);
                     self.gc_charge(allocated);
                     DenseScalarStore::Stored
                 }
@@ -2397,6 +2416,8 @@ impl Runtime {
         #[allow(clippy::cast_possible_truncation)]
         match target.set_dense_scalar_at(offset as usize + 1, value) {
             Some(allocated) => {
+                target.version = target.version.wrapping_add(1);
+                self.table_writes = self.table_writes.wrapping_add(1);
                 self.gc_charge(allocated);
                 true
             }
@@ -2430,6 +2451,8 @@ impl Runtime {
         let Some(allocated) = target.set_dense_reference(key, value) else {
             return false;
         };
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
         let index = crate::runtime::table_storage::array_offset(key) as usize;
         self.gc_charge(allocated);
         // Only a table or closure is a collectable object.
@@ -2556,8 +2579,12 @@ impl Runtime {
             return Err(RuntimeError::InvalidTable(table));
         };
         let stored = target.overwrite_scalar_string(key, value);
-        if stored && target.watched {
-            self.inherit_epoch += 1;
+        if stored {
+            target.version = target.version.wrapping_add(1);
+            self.table_writes = self.table_writes.wrapping_add(1);
+            if target.watched {
+                self.inherit_epoch += 1;
+            }
         }
         Ok(stored)
     }
@@ -2610,9 +2637,11 @@ impl Runtime {
                     self.gc_partial_dirty = true;
                 }
                 target.forget_absent_metamethods();
+                target.version = target.version.wrapping_add(1);
                 if target.watched {
                     self.inherit_epoch += 1;
                 }
+                self.table_writes = self.table_writes.wrapping_add(1);
                 Ok(true)
             }
             Tombstoned::Absent => {
@@ -2674,9 +2703,11 @@ impl Runtime {
             self.gc_partial_dirty = true;
         }
         target.forget_absent_metamethods();
+        target.version = target.version.wrapping_add(1);
         if target.watched {
             self.inherit_epoch += 1;
         }
+        self.table_writes = self.table_writes.wrapping_add(1);
         Ok(true)
     }
 
@@ -2861,9 +2892,11 @@ impl Runtime {
                 self.gc_partial_dirty = true;
             }
             *probe.absent_metamethods.get_mut() = 0;
+            probe.version = probe.version.wrapping_add(1);
             if probe.watched {
                 self.inherit_epoch += 1;
             }
+            self.table_writes = self.table_writes.wrapping_add(1);
             probe
         };
         if !changes_gc

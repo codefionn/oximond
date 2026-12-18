@@ -900,7 +900,40 @@ impl Runtime {
         };
         Ok(table)
     }
-    pub(crate) fn table_mut(&mut self, handle: TableHandle) -> RuntimeResult<&mut Table> {
+    #[inline]
+    pub(crate) const fn table_writes(&self) -> u64 {
+        self.table_writes
+    }
+
+    #[inline]
+    pub(crate) fn table_version(&self, handle: TableHandle) -> Option<u32> {
+        self.tables.get(handle.0).map(|table| table.version)
+    }
+
+    #[inline]
+    pub(crate) const fn gc_partial_table_active(&self) -> bool {
+        self.gc_partial_table.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn tables_capacity(&self) -> usize {
+        self.tables.slots.capacity()
+    }
+
+    #[inline]
+    pub(crate) fn cells_capacity(&self) -> usize {
+        self.cells.slots.capacity()
+    }
+
+    #[inline]
+    pub(crate) fn table_has_no_metatable(&self, handle: TableHandle) -> bool {
+        self.tables
+            .get(handle.0)
+            .is_some_and(|table| table.metatable.is_none())
+    }
+
+    #[inline]
+    pub(crate) fn table_mut_no_version(&mut self, handle: TableHandle) -> RuntimeResult<&mut Table> {
         if self.gc_partial_table == Some(handle) {
             // A major cycle is tracing this table in chunks.
             self.gc_partial_dirty = true;
@@ -915,6 +948,13 @@ impl Runtime {
         if table.watched {
             self.inherit_epoch += 1;
         }
+        Ok(table)
+    }
+
+    pub(crate) fn table_mut(&mut self, handle: TableHandle) -> RuntimeResult<&mut Table> {
+        self.table_writes = self.table_writes.wrapping_add(1);
+        let table = self.table_mut_no_version(handle)?;
+        table.version = table.version.wrapping_add(1);
         Ok(table)
     }
 
