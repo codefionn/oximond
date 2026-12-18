@@ -841,18 +841,19 @@ const COMPILE_COST_PER_CLIF: u64 = 13_000;
 /// lowering together. `algorithm/nbody`'s tree of 98 operations in four
 /// members took 1.32M.
 const MIR_TREE_COST_PER_OP: u64 = 14_000;
-/// What a side compiled apart costs per operation of its trace IR. Such a
-/// side goes to Cranelift: `algorithm/nbody`'s three took 0.62M for 16
-/// operations and 1.34M for 22 at the baseline tier, and 2.19M for 18 at the
-/// optimized tier. This is the low end, so a tree is compiled again only
-/// where that is clearly the cheaper compile.
+/// Fixed Cranelift compile overhead for a side compiled apart (pipeline setup,
+/// regalloc, ISLE lowering), in instructions. An 18-op optimized side of
+/// `algorithm/nbody` measured 2.41M instructions in Cranelift, vs ~1.1M to
+/// recompile the entire 5-member tree with MIR.
+const APART_FIXED_COST: u64 = 1_500_000;
+/// Marginal cost per trace-IR op of a side compiled apart by Cranelift.
 const APART_COST_PER_OP: u64 = 40_000;
 
 /// Whether the MIR backend compiles a tree of `tree` operations, the sides
 /// waiting among them, for less than those `waiting` operations cost
 /// compiled apart.
 const fn joining_costs_less(tree: u64, waiting: u64) -> bool {
-    tree * MIR_TREE_COST_PER_OP <= waiting * APART_COST_PER_OP
+    waiting > 0 && tree * MIR_TREE_COST_PER_OP <= APART_FIXED_COST + waiting * APART_COST_PER_OP
 }
 
 #[cfg(test)]

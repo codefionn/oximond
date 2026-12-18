@@ -4500,11 +4500,25 @@ impl TracePolicy {
         if recorder.met_long_inner_loop() || !(site_at.is_counted_latch || site_at.is_while_jump) {
             return false;
         }
+        // If the callee loop we met is already covered by a compiled trace
+        // tree, restarting to unroll that loop nest into the caller only
+        // blows LimitExceeded or duplicates the covering tree.
+        if let Some((_, inner_header)) = site_at.branch_back
+            && self
+                .sites
+                .site(at.chunk, inner_header)
+                .is_some_and(|inner| inner.state == SiteState::Covered)
+        {
+            return false;
+        }
         let (chunk, header) = (Arc::clone(recorder.chunk()), recorder.site_pc());
         let Some(site) = self.sites.site_mut(&chunk, header) else {
             return false;
         };
-        if site.head.is_some() || site.restarts >= MAX_RECORDING_RESTARTS {
+        if site.head.is_some()
+            || site.restarts >= MAX_RECORDING_RESTARTS
+            || site.unroll_overflowed
+        {
             return false;
         }
         site.restarts += 1;
@@ -5652,10 +5666,16 @@ impl TracePolicy {
         }
         // A side that ended in front of a loop: the loop is recorded next,
         // from the state the side's exit restores, so that both join the
-        // tree in one compile. An outer side that leaves the outermost loop
-        // around the root likewise gets the code beyond that loop, when the
-        // loop is nearly done.
-        let beyond = (closed.entered_loop.is_none()
+        // tree in one compile. An outer side of the root that leaves the
+        // outermost loop around the root likewise gets the code beyond that
+        // loop, when the loop is nearly done. Only a direct side of the root
+        // (`parent.is_none()`) starts at `(root.latch, root.latch + 1)`, which
+        // is what the beyond-side scout watches; scouting a descendant or
+        // caller-returning side would match the root's outer loop against the
+        // descendant's guards and record unreachable duplicates.
+        let beyond = (target.key.parent.is_none()
+            && recorder.returned_into().is_none()
+            && closed.entered_loop.is_none()
             && recorder.captured().is_empty()
             && self.compile)
             .then(|| native::beyond_anchor(&chunk, trace.tree_ir(), trace.header_pc(), &closed.ir))
