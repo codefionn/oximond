@@ -50,6 +50,7 @@ pub use compile::{
     compile_trace_forcing_guard, compile_trace_forcing_member_guard, compile_trace_with,
     compile_trace_with_plan,
 };
+pub(crate) use compile::compile_verified_tree_job;
 pub use exit::{
     CLOSURE_ROW_CELLS, CLOSURE_ROW_TABLE_WORDS, CLOSURE_ROW_WORDS, ExitDescriptor, ExitSlot,
     HostEntry, MAX_FUNCTION_TABLE_LANES, MAX_TRACE_STRING_LANES, MAX_TRACE_TABLE_LANES,

@@ -3214,7 +3214,7 @@ impl TraceIr {
 
     /// Whether a [`TraceOp::ArraySet`] on the array binding `binding` never
     /// calls the VM: its table's header binding is strict.
-    fn set_stays_in_place(&self, binding: u32) -> bool {
+    pub(super) fn set_stays_in_place(&self, binding: u32) -> bool {
         let Some(register) = self
             .bindings
             .get(binding as usize)

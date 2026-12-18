@@ -1357,35 +1357,55 @@ impl Target for X64 {
         // r11), and none touches rax, which holds the code: a slot is copied
         // with `push` and `pop`.
         let mut q = Seq::new();
+        let mut has_indirect = false;
+        let mut has_normal = false;
+        let mut has_control = false;
+        let mut has_return = false;
+        for &(_, slot) in vals {
+            if slot & INDIRECT_SLOT != 0 {
+                has_indirect = true;
+            } else if slot & RETURN_SLOT != 0 {
+                has_return = true;
+            } else if slot & CONTROL_SLOT != 0 {
+                has_control = true;
+            } else {
+                has_normal = true;
+            }
+        }
         // The words read through the control block: r11 is the buffer's
         // address for the push, then the exit area's for the pop (read with
         // rsp 8 lower than the frame has it).
-        for &(loc, slot) in vals {
-            if slot & INDIRECT_SLOT == 0 {
+        if has_indirect {
+            for &(loc, slot) in vals {
+                if slot & INDIRECT_SLOT == 0 {
+                    continue;
+                }
+                let Loc::Imm(at) = loc else {
+                    panic!("an indirect word names a byte offset");
+                };
+                if q.n > Seq::CAP - 40 {
+                    s.put(q.bytes());
+                    q.n = 0;
+                }
+                // mov r11, [rsp + 8 * (area_slot + 1)]; mov r11, [r11 + indirect]
+                q.raw(&[0x4C, 0x8B]);
+                q.rsp_disp(R11 & 7, 8 * (area_slot + 1) as i32);
+                q.raw(&[0x4D, 0x8B]);
+                q.r11_disp(R11 & 7, indirect);
+                // push qword [r11 + at]
+                q.raw(&[0x41, 0xFF]);
+                q.r11_disp(6, at as i32);
+                // mov r11, [rsp + 8 + 8 * area_slot]; pop qword [r11 + disp]
+                q.raw(&[0x4C, 0x8B]);
+                q.rsp_disp(R11 & 7, 8 * (area_slot + 1) as i32);
+                q.raw(&[0x41, 0x8F]);
+                q.r11_disp(0, 8 * (slot & !INDIRECT_SLOT) as i32);
+            }
+        }
+        for (control, needed) in [(false, has_normal), (true, has_control)] {
+            if !needed {
                 continue;
             }
-            let Loc::Imm(at) = loc else {
-                panic!("an indirect word names a byte offset");
-            };
-            if q.n > Seq::CAP - 40 {
-                s.put(q.bytes());
-                q.n = 0;
-            }
-            // mov r11, [rsp + 8 * (area_slot + 1)]; mov r11, [r11 + indirect]
-            q.raw(&[0x4C, 0x8B]);
-            q.rsp_disp(R11 & 7, 8 * (area_slot + 1) as i32);
-            q.raw(&[0x4D, 0x8B]);
-            q.r11_disp(R11 & 7, indirect);
-            // push qword [r11 + at]
-            q.raw(&[0x41, 0xFF]);
-            q.r11_disp(6, at as i32);
-            // mov r11, [rsp + 8 + 8 * area_slot]; pop qword [r11 + disp]
-            q.raw(&[0x4C, 0x8B]);
-            q.rsp_disp(R11 & 7, 8 * (area_slot + 1) as i32);
-            q.raw(&[0x41, 0x8F]);
-            q.r11_disp(0, 8 * (slot & !INDIRECT_SLOT) as i32);
-        }
-        for control in [false, true] {
             let mut loaded = false;
             for &(loc, slot) in vals {
                 if slot & (INDIRECT_SLOT | RETURN_SLOT) != 0
@@ -1448,18 +1468,20 @@ impl Target for X64 {
         }
         // A returned value replaces the code, after the stores, so a stub
         // that shares them returns it as well.
-        for &(loc, slot) in vals {
-            if slot & RETURN_SLOT != 0 {
-                let mut e = Enc::new();
-                match loc {
-                    Loc::Reg(r) => {
-                        assert_eq!(class_of_reg(r), Class::Gpr, "an integer is returned");
-                        e.op_rr(0, true, &[0x89], r, RAX);
+        if has_return {
+            for &(loc, slot) in vals {
+                if slot & RETURN_SLOT != 0 {
+                    let mut e = Enc::new();
+                    match loc {
+                        Loc::Reg(r) => {
+                            assert_eq!(class_of_reg(r), Class::Gpr, "an integer is returned");
+                            e.op_rr(0, true, &[0x89], r, RAX);
+                        }
+                        Loc::Slot(k) => e.op_rm(0, true, &[0x8B], RAX, slot_mem(k)),
+                        Loc::Imm(v) => e.mov_ri(RAX, v),
                     }
-                    Loc::Slot(k) => e.op_rm(0, true, &[0x8B], RAX, slot_mem(k)),
-                    Loc::Imm(v) => e.mov_ri(RAX, v),
+                    put(s, &e);
                 }
-                put(s, &e);
             }
         }
         jmp(s, Tgt::Epilogue);

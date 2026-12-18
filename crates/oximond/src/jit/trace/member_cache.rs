@@ -43,8 +43,18 @@ thread_local! {
     static CACHE: RefCell<OptimizedMembers> = const { RefCell::new(OptimizedMembers::new()) };
 }
 
+/// Input members to [`optimize_tree_input`], allowing owned/shared inputs to
+/// populate cache misses without cloning [`TraceIr`].
+pub(super) enum OptimizeInput<'a> {
+    Borrowed(&'a [TreeMember]),
+    Owned(Vec<TreeMember>),
+    Root(Arc<TraceIr>),
+    SharedPlan(Arc<Vec<TreeMember>>),
+}
+
 /// Optimizes the members `planned` of tree `id` with the compile thread's
 /// cache (see [`OptimizedMembers::optimize_tree`]).
+#[allow(dead_code)]
 pub(super) fn optimize_tree(
     id: TraceId,
     planned: &[TreeMember],
@@ -53,7 +63,29 @@ pub(super) fn optimize_tree(
     writes: &TreeWrites,
     total: &mut OptimizeStats,
 ) -> Vec<Arc<TraceIr>> {
-    CACHE.with_borrow_mut(|cache| cache.optimize_tree(id, planned, level, flags, writes, total))
+    optimize_tree_input(
+        id,
+        OptimizeInput::Borrowed(planned),
+        level,
+        flags,
+        writes,
+        total,
+    )
+}
+
+/// Optimizes `input` for tree `id` with the compile thread's cache, moving or
+/// sharing source IR on misses instead of deep-cloning it.
+pub(super) fn optimize_tree_input(
+    id: TraceId,
+    input: OptimizeInput<'_>,
+    level: OptimizeLevel,
+    flags: TracingOptFlags,
+    writes: &TreeWrites,
+    total: &mut OptimizeStats,
+) -> Vec<Arc<TraceIr>> {
+    CACHE.with_borrow_mut(|cache| {
+        cache.optimize_tree_input(id, input, level, flags, writes, total)
+    })
 }
 
 /// The exit plans in `context` that the members of tree `id`, which
@@ -135,24 +167,38 @@ fn weight(ir: &TraceIr) -> usize {
         GuardInfo, RegisterEntry, Snapshot, SnapshotFrame, TraceInstruction, ValueInfo,
     };
     use std::mem::size_of;
+    let regs_per_snap = ir
+        .frames
+        .first()
+        .map_or(0, |frame| usize::from(frame.register_count));
     size_of::<TraceIr>()
         + ir.values.capacity() * size_of::<ValueInfo>()
         + (ir.preheader.capacity() + ir.body.capacity()) * size_of::<TraceInstruction>()
         + ir.guards.capacity() * size_of::<GuardInfo>()
-        + ir.snapshots
-            .iter()
-            .map(|snapshot| {
-                size_of::<Snapshot>()
-                    + snapshot
-                        .frames
-                        .iter()
-                        .map(|frame| {
-                            size_of::<SnapshotFrame>()
-                                + frame.registers.len() * size_of::<RegisterEntry>()
-                        })
-                        .sum::<usize>()
-            })
-            .sum::<usize>()
+        + ir.snapshots.len()
+            * (size_of::<Snapshot>()
+                + size_of::<SnapshotFrame>()
+                + regs_per_snap * size_of::<RegisterEntry>())
+}
+
+/// Source IR held by a cached member without forcing a deep clone on cache miss.
+enum CachedSource {
+    Owned(TraceIr),
+    Root(Arc<TraceIr>),
+    SharedPlan {
+        plan: Arc<Vec<TreeMember>>,
+        index: usize,
+    },
+}
+
+impl CachedSource {
+    fn as_ir(&self) -> &TraceIr {
+        match self {
+            Self::Owned(ir) => ir,
+            Self::Root(ir) => ir,
+            Self::SharedPlan { plan, index } => &plan[*index].ir,
+        }
+    }
 }
 
 /// One member of a tree as the optimizer got it and what it made of it.
@@ -160,7 +206,7 @@ pub(super) struct OptimizedMember {
     level: OptimizeLevel,
     flags: TracingOptFlags,
     writes: MemberWrites,
-    source: TraceIr,
+    source: CachedSource,
     /// Shared with the compiled tree, which keeps it as long as it lives.
     pub(super) optimized: Arc<TraceIr>,
     stats: OptimizeStats,
@@ -178,14 +224,15 @@ impl OptimizedMember {
         flags: TracingOptFlags,
         writes: &MemberWrites,
     ) -> bool {
+        let cached = self.source.as_ir();
         // The cheap tests first: most misses differ in size.
         self.level == level
             && self.flags == flags
-            && self.source.id == source.id
-            && self.source.body.len() == source.body.len()
-            && self.source.values.len() == source.values.len()
-            && self.source.snapshots.len() == source.snapshots.len()
-            && self.source == *source
+            && cached.id == source.id
+            && cached.body.len() == source.body.len()
+            && cached.values.len() == source.values.len()
+            && cached.snapshots.len() == source.snapshots.len()
+            && (std::ptr::eq(cached, source) || *cached == *source)
             && self.writes.optimizes_alike(level, &self.optimized, writes)
     }
 }
@@ -214,6 +261,7 @@ impl OptimizedMembers {
     /// with `flags`, each reading `writes` for itself. A member the tree's
     /// last compile optimized from the same input takes that result. Adds
     /// what the optimizer changed to `total`.
+    #[allow(dead_code)]
     pub(super) fn optimize_tree(
         &mut self,
         id: TraceId,
@@ -223,26 +271,61 @@ impl OptimizedMembers {
         writes: &TreeWrites,
         total: &mut OptimizeStats,
     ) -> Vec<Arc<TraceIr>> {
+        self.optimize_tree_input(
+            id,
+            OptimizeInput::Borrowed(planned),
+            level,
+            flags,
+            writes,
+            total,
+        )
+    }
+
+    pub(super) fn optimize_tree_input(
+        &mut self,
+        id: TraceId,
+        input: OptimizeInput<'_>,
+        level: OptimizeLevel,
+        flags: TracingOptFlags,
+        writes: &TreeWrites,
+        total: &mut OptimizeStats,
+    ) -> Vec<Arc<TraceIr>> {
+        let input = match input {
+            OptimizeInput::SharedPlan(plan) => match Arc::try_unwrap(plan) {
+                Ok(owned) => OptimizeInput::Owned(owned),
+                Err(shared) => OptimizeInput::SharedPlan(shared),
+            },
+            other => other,
+        };
+        let count = match &input {
+            OptimizeInput::Borrowed(slice) => slice.len(),
+            OptimizeInput::Owned(vec) => vec.len(),
+            OptimizeInput::Root(_) => 1,
+            OptimizeInput::SharedPlan(plan) => plan.len(),
+        };
         let mut previous = match self.trees.iter().position(|(tree, _)| *tree == id) {
             Some(position) => self.trees.remove(position).1,
             None => Vec::new(),
         };
         self.weight -= previous.iter().map(|member| member.weight).sum::<usize>();
-        let mut kept = Vec::with_capacity(planned.len());
-        let mut optimized = Vec::with_capacity(planned.len());
-        for (index, member) in planned.iter().enumerate() {
+        let mut kept = Vec::with_capacity(count);
+        let mut optimized = Vec::with_capacity(count);
+
+        let mut process_member = |index: usize,
+                                  source_ir: &TraceIr,
+                                  into_cached: &mut dyn FnMut() -> CachedSource| {
             let writes = writes.for_member(index);
-            let read = writes.read_by(&member.ir);
+            let read = writes.read_by(source_ir);
             let known = previous
                 .iter()
-                .position(|known| known.matches(&member.ir, level, flags, &read));
+                .position(|known| known.matches(source_ir, level, flags, &read));
             let entry = if let Some(position) = known {
                 self.hits += 1;
                 let entry = previous.swap_remove(position);
                 // Debug builds, the tests among them, check every reuse
                 // against what the optimizer makes now.
                 debug_assert!(
-                    optimize_tree_member(&member.ir, level, flags, &writes)
+                    optimize_tree_member(source_ir, level, flags, &writes)
                         == ((*entry.optimized).clone(), entry.stats),
                     "the cached optimization of member {index} of tree {id:?} differs from a \
                      fresh one",
@@ -250,13 +333,14 @@ impl OptimizedMembers {
                 entry
             } else {
                 self.misses += 1;
-                let (ir, stats) = optimize_tree_member(&member.ir, level, flags, &writes);
+                let (ir, stats) = optimize_tree_member(source_ir, level, flags, &writes);
+                let w = weight(source_ir) + weight(&ir);
                 OptimizedMember {
                     level,
                     flags,
                     writes: read,
-                    weight: weight(&member.ir) + weight(&ir),
-                    source: member.ir.clone(),
+                    weight: w,
+                    source: into_cached(),
                     optimized: Arc::new(ir),
                     stats,
                     plan: None,
@@ -265,6 +349,101 @@ impl OptimizedMembers {
             total.accumulate(entry.stats);
             optimized.push(Arc::clone(&entry.optimized));
             kept.push(entry);
+        };
+
+        match input {
+            OptimizeInput::Borrowed(slice) => {
+                for (index, member) in slice.iter().enumerate() {
+                    process_member(index, &member.ir, &mut || {
+                        CachedSource::Owned(member.ir.clone())
+                    });
+                }
+            }
+            OptimizeInput::Owned(vec) => {
+                for (index, member) in vec.into_iter().enumerate() {
+                    let mut slot = Some(member.ir);
+                    let ir_ref: &TraceIr = slot.as_ref().expect("present");
+                    // SAFETY/borrow split: optimize while borrowed, then move out on miss.
+                    let writes_m = writes.for_member(index);
+                    let read = writes_m.read_by(ir_ref);
+                    let known = previous
+                        .iter()
+                        .position(|known| known.matches(ir_ref, level, flags, &read));
+                    let entry = if let Some(position) = known {
+                        self.hits += 1;
+                        let entry = previous.swap_remove(position);
+                        debug_assert!(
+                            optimize_tree_member(ir_ref, level, flags, &writes_m)
+                                == ((*entry.optimized).clone(), entry.stats),
+                            "the cached optimization of member {index} of tree {id:?} differs from a \
+                             fresh one",
+                        );
+                        entry
+                    } else {
+                        self.misses += 1;
+                        let (ir, stats) = optimize_tree_member(ir_ref, level, flags, &writes_m);
+                        let w = weight(ir_ref) + weight(&ir);
+                        OptimizedMember {
+                            level,
+                            flags,
+                            writes: read,
+                            weight: w,
+                            source: CachedSource::Owned(slot.take().expect("present")),
+                            optimized: Arc::new(ir),
+                            stats,
+                            plan: None,
+                        }
+                    };
+                    total.accumulate(entry.stats);
+                    optimized.push(Arc::clone(&entry.optimized));
+                    kept.push(entry);
+                }
+            }
+            OptimizeInput::Root(root) => {
+                let mut slot = Some(root);
+                let ir_ref: &TraceIr = slot.as_ref().expect("present");
+                let writes_m = writes.for_member(0);
+                let read = writes_m.read_by(ir_ref);
+                let known = previous
+                    .iter()
+                    .position(|known| known.matches(ir_ref, level, flags, &read));
+                let entry = if let Some(position) = known {
+                    self.hits += 1;
+                    let entry = previous.swap_remove(position);
+                    debug_assert!(
+                        optimize_tree_member(ir_ref, level, flags, &writes_m)
+                            == ((*entry.optimized).clone(), entry.stats),
+                        "the cached optimization of member 0 of tree {id:?} differs from a \
+                         fresh one",
+                    );
+                    entry
+                } else {
+                    self.misses += 1;
+                    let (ir, stats) = optimize_tree_member(ir_ref, level, flags, &writes_m);
+                    let w = weight(ir_ref) + weight(&ir);
+                    OptimizedMember {
+                        level,
+                        flags,
+                        writes: read,
+                        weight: w,
+                        source: CachedSource::Root(slot.take().expect("present")),
+                        optimized: Arc::new(ir),
+                        stats,
+                        plan: None,
+                    }
+                };
+                total.accumulate(entry.stats);
+                optimized.push(Arc::clone(&entry.optimized));
+                kept.push(entry);
+            }
+            OptimizeInput::SharedPlan(plan) => {
+                for index in 0..plan.len() {
+                    process_member(index, &plan[index].ir, &mut || CachedSource::SharedPlan {
+                        plan: Arc::clone(&plan),
+                        index,
+                    });
+                }
+            }
         }
         let added: usize = kept.iter().map(|member| member.weight).sum();
         // A tree too big to keep is not kept, and does not push out the rest.

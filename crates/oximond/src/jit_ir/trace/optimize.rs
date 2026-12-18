@@ -735,6 +735,7 @@ fn optimize_pipeline(
         });
         icount("finish", || draft.finish())
     };
+    #[cfg(debug_assertions)]
     if icount("verify", || current.verify_optimized()).is_err() {
         return (ir.clone(), OptimizeStats::default());
     }
@@ -799,28 +800,34 @@ fn run_passes(
             // never on a trace without table loads, and not again after a
             // round in which it removed nothing.
             let mut forward = options.memory && has_loads;
-            for _ in 0..MAX_ROUNDS {
-                let mut changes = 0;
-                changes += step("copy-elimination", &eliminate_copies_in);
-                changes += step("constant-folding", &fold_constants_in);
-                changes += step("guard-elimination", &eliminate_guards_in);
+            for round in 0..MAX_ROUNDS {
+                if round == 0 {
+                    // Copy elimination runs first on round 0; later passes
+                    // rewrite via `Draft::replace` without creating new `Move`s.
+                    step("copy-elimination", &eliminate_copies_in);
+                }
+                step("constant-folding", &fold_constants_in);
+                step("guard-elimination", &eliminate_guards_in);
+                let mut recheck = 0;
                 if forward {
                     let removed = step("load-forwarding", &forward_loads_in);
                     forward = removed != 0;
-                    changes += removed;
+                    recheck += removed;
                 }
-                changes += step("value-numbering", &number_values_in);
+                recheck += step("value-numbering", &number_values_in);
                 if has_concat_len {
-                    changes += step("concat-length", &sink_concat_lengths_in);
+                    recheck += step("concat-length", &sink_concat_lengths_in);
                 }
                 if has_slices {
-                    changes += step("substrings", &sink);
+                    recheck += step("substrings", &sink);
                 }
                 let dce = step("dead-code", &eliminate_dead_code_in);
-                // Dead-code elimination is a complete single backward sweep;
-                // without string-sinking ops, removing dead instructions cannot
-                // unlock any earlier pass.
-                if changes == 0 && (dce == 0 || (!has_concat_len && !has_slices)) {
+                // Copy elimination ran first, constant folding propagates
+                // forward in place, guard elimination never unlocks earlier
+                // passes, and DCE is a single backward sweep. Only forwarding,
+                // value numbering, or string sinking (or DCE when string
+                // sinking is active) can unlock work in another round.
+                if recheck == 0 && (dce == 0 || (!has_concat_len && !has_slices)) {
                     break;
                 }
             }
