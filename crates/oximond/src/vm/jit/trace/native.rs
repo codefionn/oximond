@@ -1387,7 +1387,7 @@ fn side_exits_with(
             }
             // An exit inside inlined calls takes a side that starts there,
             // when the calls are ones a side can rebuild.
-            if !continues || !guard_continues || !( !has_inner(exit) || is_seedable(exit) ) {
+            if !continues || !guard_continues || (has_inner(exit) && !is_seedable(exit)) {
                 return None;
             }
             let origin = descriptor.origin?;
@@ -3072,7 +3072,7 @@ impl InstalledTrace {
             let mut prev: Option<usize> = None;
             let mut pending_batch = Vec::with_capacity(queued.len());
             let mut iter = queued.into_iter();
-            while let Some((key, mut side, recorded)) = iter.next() {
+            for (key, mut side, recorded) in iter.by_ref() {
                 let before = prev.take();
                 if key.parent == Some(PREVIOUS_SIDE) {
                     match (before, side.parent) {
@@ -3110,13 +3110,13 @@ impl InstalledTrace {
                 batch_keys.push((key, recorded));
                 prev = Some(added);
             }
-            if batch_ok && !batch_keys.is_empty() {
-                if let Ok(members) = crate::jit_ir::trace::plan_tree(&batch_tree)
-                    && !self.demotion_costs_more(&members)
-                {
-                    let keys: Vec<SideKey> = batch_keys.into_iter().map(|(k, _)| k).collect();
-                    return Some((Some((batch_tree, Arc::new(members))), keys, 0));
-                }
+            if batch_ok
+                && !batch_keys.is_empty()
+                && let Ok(members) = crate::jit_ir::trace::plan_tree(&batch_tree)
+                && !self.demotion_costs_more(&members)
+            {
+                let keys: Vec<SideKey> = batch_keys.into_iter().map(|(k, _)| k).collect();
+                return Some((Some((batch_tree, Arc::new(members))), keys, 0));
             }
             // Reassemble the queued list in original order for the one-by-one fallback.
             let added_count = batch_keys.len();
@@ -5449,7 +5449,7 @@ struct BuiltRestore<'a> {
     virtuals: Vec<VirtualPlan>,
 }
 
-impl<'s> RestoreSink<'s> for BuiltRestore<'_> {
+impl RestoreSink<'_> for BuiltRestore<'_> {
     fn tables(&mut self, plans: Vec<VirtualPlan>) {
         self.virtuals = plans;
     }

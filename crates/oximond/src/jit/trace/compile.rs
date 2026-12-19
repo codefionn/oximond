@@ -1797,16 +1797,9 @@ pub(crate) fn compile_verified_tree_job(
     options: TraceCompileOptions,
     planned: Option<Arc<Vec<TreeMember>>>,
 ) -> Result<CompiledTrace, TraceCompileError> {
-    compile_with_input(
-        &ir,
-        Some(Arc::clone(&ir)),
-        true,
-        tier,
-        None,
-        options,
-        None,
-        planned,
-    )
+    // The compile reads the trace through one handle and keeps the other.
+    let read = Arc::clone(&ir);
+    compile_with_input(&read, Some(ir), true, tier, None, options, None, planned)
 }
 
 /// [`compile_trace_with`] for a tree `planned` was planned from (`plan_tree`
