@@ -342,18 +342,14 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
                     effects += 1;
                 }
                 match &instruction.op {
-                    TraceOp::ArraySet { binding, value, .. } => {
-                        if !ir.set_stays_in_place(*binding)
-                            || ir.value_type(*value) == Some(TraceType::Nil)
-                        {
+                    TraceOp::ArraySet { binding, .. } => {
+                        if !ir.set_stays_in_place(*binding) {
                             hash_or_del = true;
                         }
                     }
                     TraceOp::CallHelper { helper, .. } => {
                         let fx = helper.effects();
-                        if (fx.moves_hash_storage() && !helper.is_vm_call())
-                            || fx.contains(HelperEffects::DELETES_KEYS)
-                        {
+                        if (fx.moves_hash_storage() && !helper.is_vm_call()) || fx.deletes_keys() {
                             hash_or_del = true;
                         }
                         if fx.contains(HelperEffects::WRITES_METATABLE) {
