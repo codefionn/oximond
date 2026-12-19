@@ -400,7 +400,10 @@ impl<T: Target> Compiler<T> {
                     Loc::Reg(r) => Src::Reg(r),
                     Loc::Slot(k) => Src::Slot(k),
                     other => {
-                        let s = self.t.scratch_gpr();
+                        // `divide` clobbers `scratch_gpr` (RAX) with the
+                        // dividend before `idiv`, so stage a constant divisor
+                        // in `tmp_gpr` (R11) instead.
+                        let s = self.t.tmp_gpr();
                         self.t.mov(&mut self.stubs, Loc::Reg(s), other);
                         Src::Reg(s)
                     }

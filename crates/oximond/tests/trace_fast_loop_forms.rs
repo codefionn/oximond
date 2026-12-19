@@ -278,3 +278,76 @@ fn float_keys_read_only_by_exits_are_whole_at_the_exits() {
         ",
     );
 }
+
+#[test]
+fn non_power_of_two_step_while_loop_early_exits_agree() {
+    // Folded `tests_first` loop with constant step 3 (cold SDiv with immediate
+    // divisor in exit stubs), exiting on iteration 0 (`diff == 0`) and mid-loop.
+    assert_agrees(
+        r"
+        local n = 180
+        local t = {}
+        for i = 1, n do t[i] = i end
+        local total, breaks = 0, 0
+        for round = 1, 80 do
+            if round == 50 then t[1] = false end
+            if round == 52 then t[1] = 1; t[10] = false end
+            if round == 55 then t[10] = 10; t[37] = false end
+            if round == 60 then t[37] = 37 end
+            local i = 1
+            while i <= n do
+                if t[i] == false then breaks = breaks + i; break end
+                total = total + t[i]
+                i = i + 3
+            end
+        end
+        return total, breaks
+        ",
+    );
+}
+
+#[test]
+fn keyless_float_loop_preserves_negative_zero_start() {
+    // Keyless float induction starting at -0.0 must preserve `-0.0` (1/-0.0 == -inf)
+    // both in the body and at early exits.
+    assert_agrees(
+        r"
+        local neg_inf, pos_inf, total = 0, 0, 0
+        for r = 1, 80 do
+            local x = (r % 7 == 0) and -0.0 or 0.0
+            local stop = 0
+            for k = x, 4.0, 1.0 do
+                if r == 49 and k == 0 then stop = 1 / k; break end
+                local v = 1 / k
+                if v < 0 then neg_inf = neg_inf + 1 else pos_inf = pos_inf + 1 end
+                total = total + k
+            end
+            if stop < 0 then neg_inf = neg_inf + 10 end
+        end
+        return neg_inf, pos_inf, total
+        ",
+    );
+}
+
+#[test]
+fn folded_loop_with_rejoining_outer_side_and_derived_fuel_agrees() {
+    // Outer loop is a side attached to the inner folded loop's bound guard,
+    // rejoining the inner loop repeatedly with fresh copy and fuel (including
+    // fuel poll exhaustion and early body exits).
+    assert_agrees(
+        r"
+        local t = {}
+        for i = 1, 200 do t[i] = i % 17 + 1 end
+        local total = 0
+        for outer = 1, 1500 do
+            local lim = 120 + (outer % 80)
+            local s = 0
+            for j = 1, lim do
+                s = s + t[j]
+            end
+            total = (total + s) % 1000003
+        end
+        return total
+        ",
+    );
+}

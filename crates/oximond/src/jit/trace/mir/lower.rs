@@ -3626,6 +3626,12 @@ impl<'a> Lowerer<'a, '_> {
                 continue;
             }
             let whole = integral(self, start);
+            // Reject `-0.0`: `I2F(F2I(-0.0)) == -0.0`, so `integral` accepts
+            // it, but the scaled integer copy `0` cannot preserve negative
+            // zero's sign bit in exits or `close_folded`.
+            let start_bits = self.f.bits(start);
+            let neg_zero = self.iconst(i64::MIN);
+            self.prove(Cc::Ne, start_bits, neg_zero, entry);
             if !has_checks {
                 #[allow(clippy::cast_possible_truncation, reason = "2^40")]
                 let most = MAX_INTEGER_BOUND as i64;

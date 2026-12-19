@@ -313,6 +313,7 @@ impl Lowerer<'_, '_> {
             return Ok(Vec::new());
         };
         let mut bool_bindings: Vec<u32> = Vec::new();
+        let mut all_set_bindings: Vec<u32> = Vec::new();
         for inst in &ir.body {
             match inst.op {
                 TraceOp::ArraySet {
@@ -325,6 +326,9 @@ impl Lowerer<'_, '_> {
                     if plan.key(binding, key).is_none() || tag_of(ty).is_none() {
                         return Ok(Vec::new());
                     }
+                    if !all_set_bindings.contains(&binding) {
+                        all_set_bindings.push(binding);
+                    }
                     if ty == TraceType::Boolean && !bool_bindings.contains(&binding) {
                         bool_bindings.push(binding);
                     }
@@ -336,7 +340,7 @@ impl Lowerer<'_, '_> {
                 _ => {}
             }
         }
-        if bool_bindings.is_empty() {
+        if bool_bindings.is_empty() || all_set_bindings.len() > 1 {
             return Ok(Vec::new());
         }
         let mut proven_fill = Vec::new();

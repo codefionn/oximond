@@ -503,3 +503,55 @@ fn cold_integer_arithmetic_runs_in_the_exit_stub() {
         assert_eq!(st.cold_hot, 0, "{st:?}");
     }
 }
+
+/// Cold `SDiv` with an immediate (constant) divisor must not stage the divisor
+/// in `RAX` (which `idiv` overwrites with the dividend, causing quotient 1 or
+/// SIGFPE when the dividend is 0).
+#[test]
+fn cold_sdiv_with_immediate_divisor_matches_evaluator() {
+    for divisor in [48i64, -48, 80] {
+        let mut f = Func::new();
+        let (inputs, _) = f.entry();
+        let start = count_input(&mut f, inputs);
+        let limit = f.load(Ty::I64, inputs, NONE, 1, 24);
+        let first = f.header(&[start]);
+        let copy = first;
+        let (diff, q, sum) = cold(&mut f, |f| {
+            let diff = f.bin(Op::Sub, copy, start);
+            let step = f.iconst(divisor);
+            let q = f.bin(Op::SDiv, diff, step);
+            let fuel = f.iconst(100);
+            let sum = f.bin(Op::Sub, fuel, q);
+            (diff, q, sum)
+        });
+        let step_hot = f.iconst(divisor);
+        let stepped = f.bin(Op::Add, copy, step_hot);
+        let snap = vec![(copy, 0), (diff, 1), (q, 2), (sum, 3)];
+        let cc = if divisor > 0 { Cc::Lt } else { Cc::Gt };
+        f.guard(cc, copy, limit, &snap);
+        f.back(&[stepped]);
+        let st = check(
+            &f,
+            &[Input::Int(16), Input::Int(16)],
+            "cold sdiv immediate divisor",
+            &[
+                // Exit on iteration 0: `diff == 0`, which SIGFPEd if divisor was in RAX.
+                &|sc| {
+                    sc.inputs[1] = 16;
+                    sc.inputs[3] = 16;
+                },
+                // Exit after several iterations.
+                &|sc| {
+                    sc.inputs[1] = 16;
+                    sc.inputs[3] = (16 + divisor * 5).cast_unsigned();
+                },
+                &|sc| {
+                    sc.inputs[1] = 16;
+                    sc.inputs[3] = (16 + divisor * 13).cast_unsigned();
+                },
+            ],
+        );
+        assert_eq!((st.cold_stubs, st.cold_ops), (1, 3), "{st:?}");
+        assert_eq!(st.cold_hot, 0, "{st:?}");
+    }
+}
