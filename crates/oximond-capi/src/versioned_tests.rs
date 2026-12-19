@@ -2257,3 +2257,90 @@ fn a_trace_sees_writes_that_wrap_the_version_byte_with_its_own_stores() {
         poked_matches_the_interpreter(c"drive_storing", Poke::WrapWithHelpers, writes);
     }
 }
+
+/// `reset_self()`: pushes three values, resets the state it runs on, and
+/// returns the reset's status and how many values its window held after.
+unsafe extern "C" fn reset_self(l: *mut lua_State) -> c_int {
+    unsafe {
+        for value in 0..3 {
+            lua_pushnumber(l, f64::from(value));
+        }
+        let status = reset_thread(l);
+        let held = lua_gettop(l);
+        settop(l, 0);
+        lua_pushnumber(l, f64::from(status));
+        lua_pushnumber(l, f64::from(held));
+        2
+    }
+}
+
+/// A C function resets the state it runs on. A running thread cannot be
+/// closed, so the reset fails, with its message the one value of the
+/// function's window: the window empties and stays where it is. The values
+/// of the C frames under the call are theirs, and each frame's epilogue
+/// restores a base that is still below the top.
+#[test]
+fn a_reset_inside_a_c_call_empties_only_the_window_of_that_call() {
+    unsafe {
+        let l = state_in_mode(0);
+        lua_pushcclosure(l, reset_self, 0);
+        assert_eq!(oxi_setglobal(l, c"reset_self".as_ptr()), 0);
+        // Called from C with two values under the callee.
+        lua_pushnumber(l, 11.0);
+        lua_pushnumber(l, 22.0);
+        oxi_getglobal(l, c"reset_self".as_ptr());
+        assert_eq!(oxi_pcall(l, 0, 2, 0), 0);
+        assert_eq!(lua_gettop(l), 4);
+        assert_eq!(lua_tonumber(l, 1), 11.0);
+        assert_eq!(lua_tonumber(l, 2), 22.0);
+        assert_eq!(lua_tonumber(l, 3), 2.0, "a running thread does not reset");
+        assert_eq!(
+            lua_tonumber(l, 4),
+            1.0,
+            "the window holds the message alone"
+        );
+        // Called from Lua, under a C frame that holds the same two values.
+        settop(l, 2);
+        let held = run_chunk(
+            l,
+            "local status, held = reset_self() return held + 100 * status",
+        );
+        assert_eq!(held, Value::Number(201.0));
+        assert_eq!(lua_gettop(l), 2);
+        assert_eq!(lua_tonumber(l, 1), 11.0);
+        assert_eq!(lua_tonumber(l, 2), 22.0);
+        // On a coroutine, as the function it starts with.
+        let mut child = ptr::null_mut();
+        assert_eq!(oxi_newthread(l, &mut child), 0);
+        oxi_getglobal(child, c"reset_self".as_ptr());
+        assert_eq!(oxi_resume(child, 0), 0);
+        assert_eq!(lua_gettop(child), 2);
+        assert_eq!(lua_tonumber(child, 1), 2.0);
+        assert_eq!(lua_tonumber(child, 2), 1.0);
+        lua_close(l);
+    }
+}
+
+/// Outside any C call a reset clears the whole stack of the thread's state.
+#[test]
+fn a_reset_outside_a_c_call_clears_the_whole_stack() {
+    unsafe {
+        let l = state_in_mode(0);
+        run_chunk(
+            l,
+            "function parked(a) coroutine.yield(a + 1) return 'unreached' end return 0",
+        );
+        let mut child = ptr::null_mut();
+        assert_eq!(oxi_newthread(l, &mut child), 0);
+        oxi_getglobal(child, c"parked".as_ptr());
+        lua_pushnumber(child, 1.0);
+        assert_eq!(oxi_resume(child, 1), 1);
+        assert_eq!(lua_tonumber(child, -1), 2.0);
+        lua_pushnumber(child, 5.0);
+        lua_pushnumber(child, 6.0);
+        assert_eq!(reset_thread(child), 0);
+        assert_eq!(lua_gettop(child), 0);
+        assert_eq!(lua_status(child), 0);
+        lua_close(l);
+    }
+}

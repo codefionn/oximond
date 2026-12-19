@@ -422,6 +422,102 @@ mod native_owner_tests {
         assert!(format!("{result:?}").contains("whole:3:"), "{result:?}");
     }
 
+    thread_local! {
+        /// The thread state `through_kept_thread` uses, made before the VM moved.
+        static KEPT_THREAD: std::cell::Cell<*mut lua_State> =
+            const { std::cell::Cell::new(ptr::null_mut()) };
+    }
+
+    /// `through_kept_thread()`: says whether the kept thread state names the
+    /// VM this call runs in. If it does, reads the global `marker` through
+    /// it and resumes the coroutine parked on it with 2, and returns the
+    /// marker, the resume status and what the coroutine yielded as well.
+    ///
+    /// # Safety
+    ///
+    /// `l` must be a live `lua_State` and `KEPT_THREAD` a live thread state of its family.
+    unsafe extern "C" fn through_kept_thread(l: *mut lua_State) -> c_int {
+        let kept = KEPT_THREAD.get();
+        let follows = ptr::eq((*kept).vm, (*l).vm) && ptr::eq((*kept).runtime, (*l).runtime);
+        lua_pushboolean(l, c_int::from(follows));
+        if !follows {
+            // The kept state names memory the VM left: using it is the bug.
+            return 1;
+        }
+        assert_eq!(oxi_getglobal(kept, c"marker".as_ptr()), 0);
+        let marker = lua_tonumber(kept, -1);
+        pop(kept);
+        lua_pushnumber(kept, 2.0);
+        let status = oxi_resume(kept, 1);
+        let yielded = lua_tonumber(kept, -1);
+        pop(kept);
+        lua_pushnumber(l, marker);
+        lua_pushnumber(l, f64::from(status));
+        lua_pushnumber(l, yielded);
+        4
+    }
+
+    /// A C function keeps the state `lua_newthread` gave it, and each state
+    /// reads the VM through its own copy of the pointers. When the VM moves
+    /// (`Lua::into_vm` takes it out of its box, and the host boxes it
+    /// again), a callback repoints the whole family, not only the main state
+    /// and the state it runs on: the kept state reads the moved VM's globals
+    /// and resumes its coroutine there.
+    #[test]
+    fn thread_states_follow_the_vm_when_it_moves() {
+        let build = || {
+            Lua::builder()
+                .profile(CompatibilityProfile::Lua54)
+                .build()
+                .unwrap()
+        };
+        let mut native = NativeLua::new(build()).unwrap();
+        native
+            .exec(
+                "marker = 40 \
+                 function body(a) while true do a = coroutine.yield(a + marker) end end",
+            )
+            .unwrap();
+        // SAFETY: the states belong to `native`, which outlives their use
+        // on this thread.
+        unsafe {
+            let l = native._state.0;
+            let mut kept = ptr::null_mut();
+            assert_eq!(oxi_newthread(l, &mut kept), 0);
+            let thread = pop(l);
+            rt(l).set_global("kept", thread);
+            let body = rt(l).get_global("body");
+            push(kept, body);
+            lua_pushnumber(kept, 1.0);
+            assert_eq!(oxi_resume(kept, 1), 1);
+            assert_eq!(lua_tonumber(kept, -1), 41.0);
+            pop(kept);
+            KEPT_THREAD.set(kept);
+            lua_pushcclosure(l, through_kept_thread, 0);
+            let function = pop(l);
+            rt(l).set_global("through_kept_thread", function);
+        }
+        let expected = vec![
+            Value::Boolean(true),
+            Value::Number(40.0),
+            Value::Number(1.0),
+            Value::Number(42.0),
+        ];
+        // Out of the `Lua`'s box, to this frame.
+        let mut moved = std::mem::replace(&mut *native, build()).into_vm();
+        let function = moved.runtime().get_global("through_kept_thread");
+        assert_eq!(
+            moved.call_value(function.clone(), Vec::new()).unwrap(),
+            expected
+        );
+        // And into a box of the host's.
+        let mut boxed = Box::new(moved);
+        assert_eq!(boxed.call_value(function, Vec::new()).unwrap(), expected);
+        KEPT_THREAD.set(ptr::null_mut());
+        drop(boxed);
+        drop(native);
+    }
+
     #[test]
     fn native_callbacks_survive_moving_lua_out_of_the_wrapper() {
         let lua = Lua::builder()
