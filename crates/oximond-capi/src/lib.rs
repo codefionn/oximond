@@ -4502,41 +4502,22 @@ pub unsafe extern "C" fn oxi_call(l: *mut lua_State, nargs: c_int, nresults: c_i
 ///
 /// `l` must be a live `lua_State` with at least `nargs + 1` values on its stack.
 /// The call may run Lua code and invoke `errfunc` and C closures, which must uphold their contracts while `l` is reborrowed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn oxi_pcall(
+#[cold]
+#[inline(never)]
+unsafe fn pcall_handler(l: *mut lua_State, errfunc: c_int) -> Option<Value> {
+    value(l, errfunc)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn oxi_pcall_general(
     l: *mut lua_State,
-    nargs: c_int,
+    nargs_u: usize,
+    start: usize,
     nresults: c_int,
-    errfunc: c_int,
+    handler: Option<Value>,
 ) -> c_int {
-    let handler = if errfunc != 0 {
-        value(l, errfunc)
-    } else {
-        None
-    };
-    let frame_len = (*l).stack.frame_len();
-    if nargs < 0 || frame_len < nargs as usize + 1 {
-        return failure(l, "invalid argument count");
-    }
-    let nargs_u = nargs as usize;
-    let start_ptr = (*l).stack.top.sub(nargs_u + 1);
-    let start = start_ptr.offset_from((*l).stack.buf) as usize;
-    // Fast C -> C path: when calling a C closure of this state on the main
-    // thread with no hooks, run it directly on the shared stack window
-    // `start + 1 .. len` with zero copies and no temporary CallStack.
-    if let Value::NativeFunction(handle) = *start_ptr
-        && vm(l).can_direct_c_call()
-        && let Some((direct, token)) = vm(l).host_direct_info(handle)
-        && std::ptr::fn_addr_eq(direct, host_call_direct as oximond::vm::HostDirectCallback)
-    {
-        let closure = token as *const CClosure;
-        if (*closure).state == main_state(l) {
-            return pcall_direct_c(l, handle, closure, start, nresults, handler);
-        }
-    }
-    // Move `function` and up to 8 arguments onto the Rust stack without
-    // allocating a `Vec`, then run `call_value_to_host_buf` and move the
-    // results straight onto `(*l).stack` without allocating a result `Vec`.
+    let start_ptr = (*l).stack.buf.add(start);
     const INLINE_ARGS: usize = 8;
     let outcome = if nargs_u <= INLINE_ARGS {
         let mut buf: [std::mem::MaybeUninit<Value>; INLINE_ARGS] =
@@ -4577,6 +4558,68 @@ pub unsafe extern "C" fn oxi_pcall(
         }
         Err(error) => pcall_error(l, error, handler),
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_pcall(
+    l: *mut lua_State,
+    nargs: c_int,
+    nresults: c_int,
+    errfunc: c_int,
+) -> c_int {
+    let handler = if errfunc != 0 {
+        pcall_handler(l, errfunc)
+    } else {
+        None
+    };
+    let frame_len = (*l).stack.frame_len();
+    if nargs < 0 || frame_len < nargs as usize + 1 {
+        return failure(l, "invalid argument count");
+    }
+    let nargs_u = nargs as usize;
+    let start_ptr = (*l).stack.top.sub(nargs_u + 1);
+    if let Value::Closure(handle) = *start_ptr {
+        sync_roots(l);
+        if let Some(outcome) = vm(l).call_closure_from_host_move(
+            handle,
+            start_ptr.add(1),
+            nargs_u,
+            || (*l).stack.top = start_ptr,
+        ) {
+            return match outcome {
+                Ok(()) => {
+                    let count = vm(l).host_returned_len();
+                    let wanted_count = if nresults >= 0 {
+                        nresults as usize
+                    } else {
+                        count
+                    };
+                    if (*l).stack.spare_capacity() < wanted_count {
+                        (*l).stack.grow_by(wanted_count);
+                    }
+                    let written = vm(l).move_host_returned_into(
+                        (*l).stack.top,
+                        (nresults >= 0).then_some(wanted_count),
+                    );
+                    (*l).stack.top = (*l).stack.top.add(written);
+                    0
+                }
+                Err(error) => pcall_error(l, error, handler),
+            };
+        }
+    } else if let Value::NativeFunction(handle) = *start_ptr
+        && vm(l).can_direct_c_call()
+        && let Some((direct, token)) = vm(l).host_direct_info(handle)
+        && std::ptr::fn_addr_eq(direct, host_call_direct as oximond::vm::HostDirectCallback)
+    {
+        let closure = token as *const CClosure;
+        if (*closure).state == main_state(l) {
+            let start = start_ptr.offset_from((*l).stack.buf) as usize;
+            return pcall_direct_c(l, handle, closure, start, nresults, handler);
+        }
+    }
+    let start = start_ptr.offset_from((*l).stack.buf) as usize;
+    oxi_pcall_general(l, nargs_u, start, nresults, handler)
 }
 /// Runs a C closure directly on the shared stack window at `start + 1..` for
 /// [`oxi_pcall`], avoiding `CallStack::new()`, `HostSnapshot`, `GcRootBuilder`,

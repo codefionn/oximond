@@ -517,13 +517,16 @@ impl CallStack {
     /// two calls at its bottom. `None` while an activation is live or a
     /// captured variable still names a slot, which only an unfinished run
     /// leaves.
-    pub(crate) fn recycled(mut self) -> Option<Self> {
+    /// Prepares `self` in place for reuse after a host entry returns. Returns
+    /// `false` if any activation is still live or an open upvalue remains.
+    #[inline(always)]
+    pub(crate) fn prepare_recycle(&mut self) -> bool {
         if self.live != 0 || !self.open.is_empty() {
-            return None;
+            return false;
         }
         self.drop_retired();
         self.open_top = 0;
-        Some(self)
+        true
     }
 
     /// Makes `values[..end]` addressable.
@@ -3602,6 +3605,137 @@ impl CallStack {
                 HostEntry,
                 ActivationArguments::Slice(arguments.as_ptr(), arguments.len()),
             );
+        }
+    }
+
+    /// Pushes a bottom host activation onto an empty recycled `CallStack`,
+    /// moving `nargs` values out of `args` directly into the frame's registers
+    /// (dropping any excess past `parameter_count`).
+    ///
+    /// # Safety
+    ///
+    /// `chunk` and `cells` must belong to `closure`, and `args` must be valid
+    /// for `nargs` initialized `Value`s whose ownership transfers here.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(crate) unsafe fn push_host_activation_move(
+        &mut self,
+        chunk: &Arc<Chunk>,
+        cells: &ClosureCells,
+        environment: TableHandle,
+        closure: ClosureHandle,
+        args: *mut Value,
+        nargs: usize,
+    ) {
+        if self.frames.len() != self.live {
+            self.drop_retired();
+        }
+        debug_assert_eq!(self.live, 0);
+        let size = usize::from(chunk.register_count);
+        let parameters = usize::from(chunk.parameter_count).min(size);
+        self.reserve_slots(size);
+        let copied = nargs.min(parameters);
+        let base_ptr = self.values.as_mut_ptr();
+        // SAFETY: `self.values` has at least `size` initialized slots, and
+        // `args[..nargs]` transfers ownership into `base_ptr[..copied]`.
+        unsafe {
+            for i in 0..copied {
+                let dst = base_ptr.add(i);
+                if matches!(*dst, Value::String(_)) {
+                    std::ptr::drop_in_place(dst);
+                }
+                dst.write(std::ptr::read(args.add(i)));
+            }
+            for i in copied..nargs {
+                let extra = args.add(i);
+                if matches!(*extra, Value::String(_)) {
+                    std::ptr::drop_in_place(extra);
+                }
+            }
+            for i in copied..size {
+                let dst = base_ptr.add(i);
+                if matches!(*dst, Value::String(_)) {
+                    std::ptr::drop_in_place(dst);
+                }
+                dst.write(Value::Nil);
+            }
+            let mut frame = Frame::activation(
+                FrameChunk::borrowed(chunk),
+                CaptureCells::borrow_shared(cells),
+                None,
+                None,
+                environment,
+                closure,
+            );
+            frame.top = stack_slot(size);
+            self.frames.push(frame);
+        }
+        self.live = 1;
+    }
+
+    /// Moves `count` return values starting at register `a` out of the bottom
+    /// host frame directly into `out`, drops any remaining string values in
+    /// the frame, and pops the frame without running `Frame` drop glue when it
+    /// owns nothing.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(crate) fn take_host_top_results(&mut self, a: usize, count: usize, out: &mut Vec<Value>) {
+        debug_assert_eq!(self.live, 1);
+        debug_assert!(self.open_top <= self.frames[0].base);
+        let frame = &self.frames[0];
+        let base = frame.base as usize;
+        let top = frame.top as usize;
+        let first = base - frame.vararg_count();
+        let trivial_frame = self.frames.len() == 1
+            && !frame.chunk.is_owned()
+            && !frame.upvalues.owns_slice()
+            && frame.caller.is_none()
+            && frame.call_site.is_none()
+            && frame.open.is_none()
+            && frame.extras.is_none();
+        out.clear();
+        if out.capacity() < count {
+            out.reserve(count);
+        }
+        let values_ptr = self.values.as_mut_ptr();
+        let out_ptr = out.as_mut_ptr();
+        // SAFETY: `base + a + count <= top <= self.values.len()` checked by
+        // caller; moved string slots are overwritten with `Value::Nil` so
+        // ownership transfers cleanly without double drop.
+        unsafe {
+            let ret_start = base + a;
+            let ret_end = ret_start + count;
+            for i in 0..count {
+                let slot = values_ptr.add(ret_start + i);
+                let val = std::ptr::read(slot);
+                if matches!(val, Value::String(_)) {
+                    slot.write(Value::Nil);
+                }
+                out_ptr.add(i).write(val);
+            }
+            out.set_len(count);
+            for i in first..ret_start {
+                let slot = values_ptr.add(i);
+                if matches!(*slot, Value::String(_)) {
+                    std::ptr::drop_in_place(slot);
+                    slot.write(Value::Nil);
+                }
+            }
+            for i in ret_end..top {
+                let slot = values_ptr.add(i);
+                if matches!(*slot, Value::String(_)) {
+                    std::ptr::drop_in_place(slot);
+                    slot.write(Value::Nil);
+                }
+            }
+            if trivial_frame {
+                self.frames.set_len(0);
+                self.live = 0;
+            } else {
+                self.drop_retired();
+                self.frames.truncate(0);
+                self.live = 0;
+            }
         }
     }
 

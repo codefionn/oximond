@@ -490,7 +490,7 @@ pub struct Vm {
     /// functions (`read_vector`) hundreds of thousands of times, and a fresh
     /// stack allocates and nils a register window per call and frees it
     /// again.
-    spare_host_stacks: Vec<CallStack>,
+    spare_host_stacks: Vec<Box<CallStack>>,
     // Successful debugger local writes, including edits beneath host callbacks.
     local_mutation_epoch: u64,
     active_host_function: Option<NativeFunctionHandle>,
@@ -1325,8 +1325,22 @@ impl Vm {
     /// niling and freeing one per call. The dead slots a returned stack keeps
     /// are the ones the fast loop already leaves behind between two calls on
     /// one stack (see [`CallStack`]): never read, rooted or exposed.
+    #[inline(always)]
+    fn take_spare_host_stack(&mut self) -> Box<CallStack> {
+        self.spare_host_stacks
+            .pop()
+            .unwrap_or_else(|| Box::new(CallStack::new()))
+    }
+
+    #[inline(always)]
+    fn recycle_host_stack(&mut self, mut frames: Box<CallStack>) {
+        if self.spare_host_stacks.len() < SPARE_HOST_STACKS && frames.prepare_recycle() {
+            self.spare_host_stacks.push(frames);
+        }
+    }
+
     fn run(&mut self, initial: OwnedFrame) -> VmResult<Vec<Value>> {
-        let mut frames = self.spare_host_stacks.pop().unwrap_or_default();
+        let mut frames = self.take_spare_host_stack();
         frames.push(initial);
         self.run_pushed(frames)
     }
@@ -1335,7 +1349,8 @@ impl Vm {
     /// results in `self.host_returned` (reusing its buffer) and recycling the
     /// stack. Takes the fast interpreter directly when no hooks, interrupts,
     /// sampler, or native trace entry apply.
-    fn run_pushed_to_host_buf(&mut self, mut frames: CallStack) -> VmResult<()> {
+    #[inline(always)]
+    fn run_pushed_to_host_buf(&mut self, mut frames: Box<CallStack>) -> VmResult<()> {
         frames.set_host_entry();
         if self.sampler.is_none()
             && self.debug_hooks.is_empty()
@@ -1345,42 +1360,32 @@ impl Vm {
         {
             match self.interpret_fast(&mut frames) {
                 Ok(crate::vm::fast_path::FastExit::Returned) => {
-                    if self.spare_host_stacks.len() < SPARE_HOST_STACKS
-                        && let Some(frames) = frames.recycled()
-                    {
-                        self.spare_host_stacks.push(frames);
-                    }
+                    self.recycle_host_stack(frames);
                     return Ok(());
                 }
                 Ok(exit) => {
                     let result = self.finish_host_fast_exit(&mut frames, exit);
-                    if self.spare_host_stacks.len() < SPARE_HOST_STACKS
-                        && let Some(frames) = frames.recycled()
-                    {
-                        self.spare_host_stacks.push(frames);
-                    }
+                    self.recycle_host_stack(frames);
                     return result;
                 }
                 Err(error) => {
                     let result = self.unwind_host_fast_error(&mut frames, error);
-                    if self.spare_host_stacks.len() < SPARE_HOST_STACKS
-                        && let Some(frames) = frames.recycled()
-                    {
-                        self.spare_host_stacks.push(frames);
-                    }
+                    self.recycle_host_stack(frames);
                     return result;
                 }
             }
         }
+        self.run_pushed_to_host_buf_slow(frames)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_pushed_to_host_buf_slow(&mut self, mut frames: Box<CallStack>) -> VmResult<()> {
         if self.sampler.is_some() {
             self.sample_host_entry();
         }
         let result = self.run_stack_inner(&mut frames);
-        if self.spare_host_stacks.len() < SPARE_HOST_STACKS
-            && let Some(frames) = frames.recycled()
-        {
-            self.spare_host_stacks.push(frames);
-        }
+        self.recycle_host_stack(frames);
         match result {
             Ok(values) => {
                 self.host_returned = values;
@@ -1450,17 +1455,13 @@ impl Vm {
 
     /// Runs the host entry whose bottom activation `frames` holds, then
     /// keeps the stack for the next entry.
-    fn run_pushed(&mut self, mut frames: CallStack) -> VmResult<Vec<Value>> {
+    fn run_pushed(&mut self, mut frames: Box<CallStack>) -> VmResult<Vec<Value>> {
         if self.sampler.is_some() {
             self.sample_host_entry();
         }
         frames.set_host_entry();
         let result = self.run_stack_inner(&mut frames);
-        if self.spare_host_stacks.len() < SPARE_HOST_STACKS
-            && let Some(frames) = frames.recycled()
-        {
-            self.spare_host_stacks.push(frames);
-        }
+        self.recycle_host_stack(frames);
         result
     }
 

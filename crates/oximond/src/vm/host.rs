@@ -1200,6 +1200,52 @@ impl Vm {
         result
     }
 
+    /// Fast host call for a fixed-parameter non-vararg Lua closure whose
+    /// arguments live contiguously at `args[0..nargs]`. Moves `args` directly
+    /// into a recycled host `CallStack`, calls `on_pushed` before executing any
+    /// Lua bytecode (so the caller can pop its stack window first), and leaves
+    /// results in the VM's reusable host-return buffer. Returns `None` without
+    /// modifying `args` if the closure is vararg, uses `arg_register`, or is
+    /// stale.
+    ///
+    /// # Safety
+    ///
+    /// `args` must be valid for `nargs` initialized `Value`s. When this returns
+    /// `Some(_)`, ownership of `args[0..nargs]` has been moved out (the caller
+    /// must not drop them again).
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn call_closure_from_host_move(
+        &mut self,
+        handle: crate::runtime::ClosureHandle,
+        args: *mut Value,
+        nargs: usize,
+        on_pushed: impl FnOnce(),
+    ) -> Option<VmResult<()>> {
+        let parts = self.runtime.closure_call_parts(handle)?;
+        if parts.chunk.is_vararg || parts.chunk.arg_register.is_some() {
+            return None;
+        }
+        let mut frames = self
+            .spare_host_stacks
+            .pop()
+            .unwrap_or_else(|| Box::new(CallStack::new()));
+        // SAFETY: `parts` are `handle`'s own, the record roots `handle` while
+        // live, and the caller grants ownership of `args[0..nargs]`.
+        unsafe {
+            frames.push_host_activation_move(
+                parts.chunk,
+                parts.cells,
+                parts.environment,
+                handle,
+                args,
+                nargs,
+            );
+        }
+        on_pushed();
+        Some(self.run_pushed_to_host_buf(frames))
+    }
+
     /// [`Self::call_value`] taking borrowed `arguments` and leaving its results
     /// in the VM's reusable host-return buffer (read via
     /// [`Self::drain_host_returned_into`]), avoiding per-call `Vec` allocations
@@ -1218,7 +1264,10 @@ impl Vm {
             && !parts.chunk.is_vararg
             && parts.chunk.arg_register.is_none()
         {
-            let mut frames = self.spare_host_stacks.pop().unwrap_or_default();
+            let mut frames = self
+            .spare_host_stacks
+            .pop()
+            .unwrap_or_else(|| Box::new(CallStack::new()));
             // SAFETY: `parts` are `handle`'s own, and the record roots `handle`
             // while it is live.
             #[allow(unsafe_code)]
@@ -1341,7 +1390,10 @@ impl Vm {
                         // A fixed-parameter body is pushed as a Lua call
                         // pushes its callee: no detached frame, and the
                         // record borrows the closure's chunk and captures.
-                        let mut frames = self.spare_host_stacks.pop().unwrap_or_default();
+                        let mut frames = self
+            .spare_host_stacks
+            .pop()
+            .unwrap_or_else(|| Box::new(CallStack::new()));
                         // SAFETY: `parts` are `handle`'s own, and the record
                         // roots `handle` while it is live.
                         #[allow(unsafe_code)]

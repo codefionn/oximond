@@ -5456,29 +5456,27 @@ impl Vm {
         {
             return Ok(Some(FastExit::Fallback));
         }
-        let mut values = std::mem::take(&mut self.host_returned);
-        values.clear();
-        let src = &stack.values()[base + a..base + a + count];
-        values.reserve(src.len());
-        for value in src {
-            if matches!(value, Value::String(_)) {
-                values.push(value.clone());
-            } else {
-                // SAFETY: non-string values own no heap data.
-                #[allow(unsafe_code)]
-                values.push(unsafe { std::ptr::read(value) });
-            }
+        if stack.open_top() != 0 {
+            self.close_top_frame_upvalues(stack);
         }
-        self.close_top_frame_upvalues(stack);
-        stack.discard_top();
+        stack.take_host_top_results(a, count, &mut self.host_returned);
         if self.runtime.allocation_serial() != self.gc_observed_allocation_serial
             || self.runtime.gc_needs_collection()
         {
-            self.gc_safepoint_with_values(stack, &values)?;
-            self.gc_observed_allocation_serial = self.runtime.allocation_serial();
+            self.return_to_host_gc_safepoint(stack)?;
         }
-        self.host_returned = values;
         Ok(Some(FastExit::Returned))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_to_host_gc_safepoint(&mut self, stack: &mut CallStack) -> VmResult<()> {
+        let values = std::mem::take(&mut self.host_returned);
+        let result = self.gc_safepoint_with_values(stack, &values);
+        self.host_returned = values;
+        result?;
+        self.gc_observed_allocation_serial = self.runtime.allocation_serial();
+        Ok(())
     }
 
     /// The return of a plain `__index` or `__newindex` handler. An `__index`
@@ -5567,6 +5565,19 @@ impl Vm {
         pc: usize,
         jump: u64,
     ) -> FastStep {
+        if stack.len() == 1 && stack.host_entry() {
+            let count = match (opcode_byte(instruction), usize::from(instruction.b())) {
+                (op::HALT, _) => Some(0),
+                (op::RETURN, count) if count != 0 => Some(count),
+                _ => None,
+            };
+            if let Some(count) = count {
+                match self.return_to_host(stack, usize::from(instruction.a()), count) {
+                    Ok(Some(FastExit::Fallback)) => {}
+                    result => return result.map_err(Box::new),
+                }
+            }
+        }
         // A handler's return into the instruction that called it needs none
         // of the loop's state: the caller resumes from its own record.
         if self.return_handler_fast(stack, instruction) {
