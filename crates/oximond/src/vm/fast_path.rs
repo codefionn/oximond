@@ -321,6 +321,8 @@ impl Vm {
         &mut self,
         stack: &mut CallStack,
     ) -> VmResult<FastExit> {
+        // The loop stores to tables without counting the writes.
+        self.runtime.note_lua_run();
         // A hooked loop offers backedges to the trace engine only under a
         // count hook that traces share, and it records only then.
         let hooked_traces = HOOKED && self.count_traces_allowed(stack);

@@ -146,6 +146,9 @@ fn call(
     // no table (and per-table versions skip untouched tables when one was written).
     let cell_writes = vm.runtime.cell_writes();
     let table_writes = vm.runtime.table_writes();
+    let lua_runs = vm.runtime.lua_runs();
+    #[cfg(debug_assertions)]
+    let loop_stores = vm.runtime.loop_stores();
     let tables_cap = vm.runtime.tables_capacity();
     let cells_cap = vm.runtime.cells_capacity();
     let root_env = tables
@@ -167,13 +170,28 @@ fn call(
         // The call ran and the frames stand as it left them.
         TraceHostCall::Missed => return 1,
     };
+    // The interpreter's loops store to tables without counting: after a
+    // call that entered one, every table counts as written and no version
+    // says otherwise. Anything else that changes a table counts the write
+    // and bumps the table's version, a byte: a version compares with the
+    // one the run recorded only after fewer writes than a byte counts, by
+    // this call or by the trace's own helpers before it.
+    let lua_ran = vm.runtime.lua_runs() != lua_runs;
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        lua_ran || vm.runtime.loop_stores() == loop_stores,
+        "a loop's table store without an entry of the loop"
+    );
     let cells_written = vm.runtime.cell_writes() != cell_writes;
-    let cells_changed = cells_written || vm.runtime.cells_capacity() != cells_cap;
+    let cells_changed = cells_written || lua_ran || vm.runtime.cells_capacity() != cells_cap;
     let table_delta = vm.runtime.table_writes().wrapping_sub(table_writes);
-    let tables_written = table_delta != 0;
+    let tables_written = table_delta != 0 || lua_ran;
     let tables_moved = vm.runtime.tables_capacity() != tables_cap;
     let gc_partial = vm.runtime.gc_partial_table_active();
-    let version_safe = !tables_moved && !gc_partial && table_delta < u64::from(u32::MAX);
+    let version_safe = !lua_ran
+        && !tables_moved
+        && !gc_partial
+        && tables.writes_since_versions() < u64::from(u8::MAX);
     let env_unchanged = !tables_written
         || (version_safe
             && root_env.is_some_and(|env| {
@@ -185,8 +203,8 @@ fn call(
     // strings it gave get lanes of the run's bank, which roots them until
     // the run ends: nothing else names them but the frame's registers, which
     // the trace overwrites.
-    let bindings_ok =
-        (!tables_written && !tables_moved && !gc_partial) || tables.refresh_bindings(words, version_safe);
+    let bindings_ok = (!tables_written && !tables_moved && !gc_partial)
+        || tables.refresh_bindings(words, version_safe);
     let holds = bindings_ok
         // SAFETY: `vm` is not used again before it is made again.
         && tables.externals_hold(
@@ -212,6 +230,11 @@ fn call(
     // existing row stands as it was.
     if tables_written || tables_moved || cells_changed || gc_partial {
         tables.refill_rows_in_use(area, version_safe, cells_changed);
+    }
+    // Without the versions, every binding was refreshed and every row
+    // checked or filled, each recording its table's version as it stands.
+    if !version_safe && (tables_written || tables_moved || gc_partial) {
+        tables.rebase_versions();
     }
     if objects_given {
         for (word, object) in words_out.iter().zip(&objects) {

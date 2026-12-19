@@ -1151,9 +1151,9 @@ impl Vm {
             std::mem::forget(parked);
             result
         };
-        if suppress_hooks {
-            self.debug_hook_depth = previous_hook_depth;
-        }
+        // Unconditional: an unwind through a hook frame the callback ran
+        // lowers the depth on its own.
+        self.debug_hook_depth = previous_hook_depth;
         let succeeded = raw_result.is_ok();
         let result = match raw_result {
             Ok(value) => Ok(value),
@@ -1254,20 +1254,16 @@ impl Vm {
     /// # Errors
     ///
     /// Same as [`Self::call_value`].
-    pub fn call_value_to_host_buf(
-        &mut self,
-        function: Value,
-        arguments: &[Value],
-    ) -> VmResult<()> {
+    pub fn call_value_to_host_buf(&mut self, function: Value, arguments: &[Value]) -> VmResult<()> {
         if let Value::Closure(handle) = function
             && let Some(parts) = self.runtime.closure_call_parts(handle)
             && !parts.chunk.is_vararg
             && parts.chunk.arg_register.is_none()
         {
             let mut frames = self
-            .spare_host_stacks
-            .pop()
-            .unwrap_or_else(|| Box::new(CallStack::new()));
+                .spare_host_stacks
+                .pop()
+                .unwrap_or_else(|| Box::new(CallStack::new()));
             // SAFETY: `parts` are `handle`'s own, and the record roots `handle`
             // while it is live.
             #[allow(unsafe_code)]
@@ -1391,9 +1387,9 @@ impl Vm {
                         // pushes its callee: no detached frame, and the
                         // record borrows the closure's chunk and captures.
                         let mut frames = self
-            .spare_host_stacks
-            .pop()
-            .unwrap_or_else(|| Box::new(CallStack::new()));
+                            .spare_host_stacks
+                            .pop()
+                            .unwrap_or_else(|| Box::new(CallStack::new()));
                         // SAFETY: `parts` are `handle`'s own, and the record
                         // roots `handle` while it is live.
                         #[allow(unsafe_code)]

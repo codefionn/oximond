@@ -152,9 +152,20 @@ pub struct Runtime {
     /// How many times a closure's cell was replaced or a cell reopened
     /// ([`Self::cell_rebinds`]).
     pub(crate) cell_rebinds: u64,
-    /// How many times any table's entries, array layout/border, metatable,
-    /// readonly or watched flag changed ([`Self::table_writes`]).
+    /// How many times anything but the interpreter's loops changed a
+    /// table's entries, array layout or border, metatable, readonly or
+    /// watched flag ([`Self::table_writes`]). Each such change also bumps
+    /// the table's own `version`. The loops' inline stores bump neither:
+    /// see `lua_runs`.
     pub(crate) table_writes: u64,
+    /// How many times an interpreter loop was entered. Bytecode stores to
+    /// tables without counting in `table_writes`, so a reader of the table
+    /// versions takes them as they stand only if no loop ran meanwhile.
+    pub(crate) lua_runs: u64,
+    /// The stores the loops made without counting, which a debug build
+    /// checks against `lua_runs`.
+    #[cfg(debug_assertions)]
+    pub(crate) loop_stores: u64,
     pub(crate) upvalue_identities: BTreeMap<CellHandle, UserdataHandle>,
     pub(crate) files: Arena<RuntimeFile>,
     pub(crate) userdatas: Arena<Userdata>,
@@ -403,6 +414,9 @@ impl Default for Runtime {
             cell_writes: 0,
             cell_rebinds: 0,
             table_writes: 0,
+            lua_runs: 0,
+            #[cfg(debug_assertions)]
+            loop_stores: 0,
             upvalue_identities: BTreeMap::new(),
             files: Arena::default(),
             userdatas: Arena::default(),

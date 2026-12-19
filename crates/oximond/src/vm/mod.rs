@@ -1409,16 +1409,17 @@ impl Vm {
                 self.gc_safepoint(frames)?;
                 self.gc_observed_allocation_serial = self.runtime.allocation_serial();
             }
-            FastExit::Fallback | FastExit::IndexMiss | FastExit::NewIndexMiss | FastExit::Declined => {
-                match self.interpret(frames, true) {
-                    Ok(Some(values)) => {
-                        self.host_returned = values;
-                        return Ok(());
-                    }
-                    Ok(None) => {}
-                    Err(error) => return self.unwind_host_fast_error(frames, error),
+            FastExit::Fallback
+            | FastExit::IndexMiss
+            | FastExit::NewIndexMiss
+            | FastExit::Declined => match self.interpret(frames, true) {
+                Ok(Some(values)) => {
+                    self.host_returned = values;
+                    return Ok(());
                 }
-            }
+                Ok(None) => {}
+                Err(error) => return self.unwind_host_fast_error(frames, error),
+            },
             FastExit::Backedge | FastExit::Yielded | FastExit::CountHook => {}
         }
         match self.run_stack_inner(frames) {
@@ -1433,6 +1434,8 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn unwind_host_fast_error(&mut self, frames: &mut CallStack, error: VmError) -> VmResult<()> {
+        // As `Vm::interpret` does for an error of the general loop.
+        self.abort_recording_on_error();
         if frames.is_empty() {
             return Err(error);
         }

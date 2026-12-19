@@ -1159,6 +1159,9 @@ impl Runtime {
     /// anchor names.
     #[allow(unsafe_code)]
     pub unsafe fn close_open_cell(&mut self, handle: CellHandle) -> bool {
+        // The value moves from its register into the cell: what holds the
+        // address of either (a trace's row of a closure) must look again.
+        self.cell_writes = self.cell_writes.wrapping_add(1);
         let Some(cell) = self.cells.get_mut(handle.0) else {
             return false;
         };

@@ -83,11 +83,15 @@ pub(crate) struct Table {
     /// they never make an absent key present. Atomic only so that the
     /// collector's marking threads may share the arena.
     pub(crate) absent_metamethods: std::sync::atomic::AtomicU8,
-    /// Monotonic per-table mutation counter, bumped with `Runtime::table_writes`
-    /// whenever entries, array layout/border, metatable, readonly or watched
-    /// change. Fits in the padding after `absent_metamethods` so `Table` stays
-    /// the same size.
-    pub(crate) version: u32,
+    /// Counts the changes to entries, array layout or border, metatable,
+    /// readonly and watched that `Runtime::table_writes` counts, for this
+    /// table: every change but the stores of the interpreter's loops (see
+    /// `Runtime::lua_runs`). It wraps: a reader compares two versions only
+    /// when `table_writes` moved by less than 255 between them. One byte,
+    /// because that is the padding the table had left: four more made an
+    /// arena slot 136 bytes, and every table access a multiply (1.4% to 3%
+    /// more instructions on the interpreter's table benchmarks).
+    pub(crate) version: u8,
     /// The array slots a remembered table received young stores into since
     /// the last minor collection. Valid only while the table is touched.
     pub(crate) gc_dirty: GcSlotRange,
@@ -95,6 +99,10 @@ pub(crate) struct Table {
     /// is on the carry list. Empty for a table that is not carried.
     pub(crate) gc_carry: GcSlotRange,
 }
+
+// A table's arena slot is indexed by a shift.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<crate::runtime::arena::ArenaSlot<Table>>() == 128);
 
 /// The bytes a table is charged for. The collector's own range fields are
 /// bookkeeping, so they stay out of the charge that paces collections.

@@ -42,6 +42,23 @@ pub enum SiteProbe<'a> {
 #[derive(Clone, Copy)]
 pub struct FoundTable<'a>(&'a crate::runtime::table_storage::Table);
 
+/// Marks a table store that only the interpreter's loops make (a store
+/// through a bytecode site, or of a `SetTable` into an array part). These
+/// stores bump neither the table's `version` nor `Runtime::table_writes`:
+/// they sit in the fast loop, where two more memory operands cost every
+/// instruction around them. Every entry of a loop counts in
+/// `Runtime::lua_runs` instead, and what reads the versions (a trace after
+/// a host call) trusts them only when no loop ran. A debug build counts the
+/// stores, for that reader to assert it.
+macro_rules! loop_store {
+    ($runtime:expr) => {
+        #[cfg(debug_assertions)]
+        {
+            $runtime.loop_stores = $runtime.loop_stores.wrapping_add(1);
+        }
+    };
+}
+
 impl Runtime {
     /// Reserves empty table storage without inserting keys.
     ///
@@ -534,8 +551,7 @@ impl Runtime {
             Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {
                 // SAFETY: neither value is a string, so both own no heap data.
                 unsafe { copy_value_words(slot, source) };
-                target.version = target.version.wrapping_add(1);
-                self.table_writes = self.table_writes.wrapping_add(1);
+                loop_store!(self);
                 SiteStore::Overwrote
             }
             Value::Nil
@@ -549,8 +565,7 @@ impl Runtime {
                 // SAFETY: the slot is nil and the source a scalar: neither
                 // owns heap data.
                 unsafe { copy_value_words(slot, source) };
-                target.version = target.version.wrapping_add(1);
-                self.table_writes = self.table_writes.wrapping_add(1);
+                loop_store!(self);
                 self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
                 SiteStore::Added
             }
@@ -638,8 +653,7 @@ impl Runtime {
             // SAFETY: neither value is a string, so both own no heap data.
             unsafe { copy_value_words(slot, source) };
         }
-        target.version = target.version.wrapping_add(1);
-        self.table_writes = self.table_writes.wrapping_add(1);
+        loop_store!(self);
         if added {
             self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
         }
@@ -698,8 +712,7 @@ impl Runtime {
         let value = source.clone();
         let barrier_value = value_gc_reference(&value);
         *slot = value;
-        target.version = target.version.wrapping_add(1);
-        self.table_writes = self.table_writes.wrapping_add(1);
+        loop_store!(self);
         self.gc_charge(std::mem::size_of::<TableKey>() + std::mem::size_of::<Value>());
         if let Some(reference) = barrier_value
             && (self.incremental_gc.is_some() || self.tables.is_old(table.0))
@@ -2203,6 +2216,8 @@ impl Runtime {
         }
         // SAFETY: both values are scalars, which own no heap data.
         unsafe { copy_value_words(slot, value) };
+        target.version = target.version.wrapping_add(1);
+        self.table_writes = self.table_writes.wrapping_add(1);
         true
     }
 
@@ -2337,8 +2352,7 @@ impl Runtime {
             }
             return match target.set_dense_scalar_at(offset as usize + 1, value) {
                 Some(allocated) => {
-                    target.version = target.version.wrapping_add(1);
-                    self.table_writes = self.table_writes.wrapping_add(1);
+                    loop_store!(self);
                     self.gc_charge(allocated);
                     DenseScalarStore::Stored
                 }
@@ -2451,8 +2465,7 @@ impl Runtime {
         let Some(allocated) = target.set_dense_reference(key, value) else {
             return false;
         };
-        target.version = target.version.wrapping_add(1);
-        self.table_writes = self.table_writes.wrapping_add(1);
+        loop_store!(self);
         let index = crate::runtime::table_storage::array_offset(key) as usize;
         self.gc_charge(allocated);
         // Only a table or closure is a collectable object.

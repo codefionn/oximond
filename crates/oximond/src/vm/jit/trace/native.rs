@@ -9448,6 +9448,7 @@ impl TracePolicy {
                 many_upvalues: trace.many_upvalues,
                 row_versions: Vec::new(),
                 binding_versions: Vec::new(),
+                versions_base: 0,
             }
         });
         let mut returned_shapes = None;
@@ -11207,10 +11208,16 @@ pub(super) struct ResumeHost {
     pub(super) cells_seen: CellsMemo,
     /// Per-lane `(table, version)` recorded when each table row was filled or
     /// verified, so `row_holds` skips unchanged tables in O(1).
-    pub(super) row_versions: Vec<Option<(TableHandle, u32)>>,
+    pub(super) row_versions: Vec<Option<(TableHandle, u8)>>,
     /// Per-binding `table.version` recorded at entry or last refresh, so
     /// `refresh_bindings` skips unchanged single-table bindings in O(1).
-    pub(super) binding_versions: Vec<Option<(TableHandle, u32)>>,
+    pub(super) binding_versions: Vec<Option<(TableHandle, u8)>>,
+    /// `Runtime::table_writes` when the run began, or when a host call last
+    /// had every binding and row looked at again. The versions above are
+    /// bytes: they say a table stands as recorded only while fewer writes
+    /// than a byte counts came after this, the trace's own helper stores
+    /// among them.
+    pub(super) versions_base: u64,
 }
 
 /// How many tables a run of a trace that makes tables may make before it
@@ -12386,14 +12393,12 @@ impl<'a> RunTables<'a> {
             return true;
         };
         let writes = !host.written.is_empty() || !host.captured_written.is_empty();
-        let captured_written_empty = host.captured_written.is_empty();
         // What the trace writes holds what memory held when the call began,
-        // the trace's own values. When neither globals nor cells changed and
-        // no captured local is written, memory holds the same values.
-        if writes
-            && !(env_unchanged && !cells_written && captured_written_empty)
-            && self.written_externals(frames) != written
-        {
+        // the trace's own values. Neither `Runtime::cell_writes` nor a table
+        // version stands in for this: the frame that owns an open cell
+        // writes its register without counting (a coroutine the call
+        // resumed, say).
+        if writes && self.written_externals(frames) != written {
             return false;
         }
         // A call that replaced a closure's cell may have parted two names the
@@ -12657,12 +12662,9 @@ impl<'a> RunTables<'a> {
                                         );
                                         debug_assert!(
                                             ok.is_ok()
-                                                && fresh
-                                                    .iter()
-                                                    .zip(&row[..check_fields])
-                                                    .all(|(fresh, kept)| {
-                                                        fresh == kept || *kept == 0
-                                                    }),
+                                                && fresh.iter().zip(&row[..check_fields]).all(
+                                                    |(fresh, kept)| { fresh == kept || *kept == 0 }
+                                                ),
                                             "a version-kept row is one a fill gives, or zero where it is not"
                                         );
                                     }
@@ -12774,10 +12776,34 @@ impl<'a> RunTables<'a> {
         self.refill_rows(version_safe, cells_changed);
     }
 
+    /// How many table writes `Runtime::table_writes` counted since the
+    /// recorded versions were all current, or `u64::MAX` for a run that
+    /// records none.
+    pub(super) fn writes_since_versions(&self) -> u64 {
+        self.resume
+            .as_ref()
+            .and_then(|state| state.host.as_ref())
+            .map_or(u64::MAX, |host| {
+                self.runtime()
+                    .table_writes()
+                    .wrapping_sub(host.versions_base)
+            })
+    }
+
+    /// Notes that every recorded version is current: the run began, or a
+    /// host call had all bindings refreshed and all rows checked or filled.
+    pub(super) fn rebase_versions(&mut self) {
+        let now = self.runtime().table_writes();
+        if let Some(host) = self.resume.as_mut().and_then(|state| state.host.as_mut()) {
+            host.versions_base = now;
+        }
+    }
+
     /// Snapshots each single-table binding's `(TableHandle, Table::version)` on
     /// `ResumeHost::binding_versions` at trace entry.
     fn record_binding_versions(&mut self) {
         use crate::jit_ir::trace::BindingKind;
+        self.rebase_versions();
         let count = self.kinds.len().min(self.plans.len());
         if count == 0 {
             return;

@@ -145,6 +145,8 @@ impl Vm {
         // not fetched: the prologue counts it, and it then runs here rather
         // than on a fast loop that would hand it back again.
         let mut general_once = false;
+        // The loop stores to tables without counting the writes.
+        self.runtime.note_lua_run();
         loop {
             if self.sampler.is_some() {
                 self.sample_interpreter(frames);

@@ -905,8 +905,28 @@ impl Runtime {
         self.table_writes
     }
 
+    /// How many times an interpreter loop was entered (see the field).
     #[inline]
-    pub(crate) fn table_version(&self, handle: TableHandle) -> Option<u32> {
+    pub(crate) const fn lua_runs(&self) -> u64 {
+        self.lua_runs
+    }
+
+    /// Counts an entry of an interpreter loop.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) const fn note_lua_run(&mut self) {
+        self.lua_runs = self.lua_runs.wrapping_add(1);
+    }
+
+    /// The loops' uncounted table stores so far, in a debug build.
+    #[cfg(debug_assertions)]
+    #[inline]
+    pub(crate) const fn loop_stores(&self) -> u64 {
+        self.loop_stores
+    }
+
+    #[inline]
+    pub(crate) fn table_version(&self, handle: TableHandle) -> Option<u8> {
         self.tables.get(handle.0).map(|table| table.version)
     }
 
@@ -933,7 +953,10 @@ impl Runtime {
     }
 
     #[inline]
-    pub(crate) fn table_mut_no_version(&mut self, handle: TableHandle) -> RuntimeResult<&mut Table> {
+    pub(crate) fn table_mut_no_version(
+        &mut self,
+        handle: TableHandle,
+    ) -> RuntimeResult<&mut Table> {
         if self.gc_partial_table == Some(handle) {
             // A major cycle is tracing this table in chunks.
             self.gc_partial_dirty = true;
