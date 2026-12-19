@@ -3771,10 +3771,20 @@ impl<'a> Lowerer<'a, '_> {
             let whole = integral(self, start);
             // Reject `-0.0`: `I2F(F2I(-0.0)) == -0.0`, so `integral` accepts
             // it, but the scaled integer copy `0` cannot preserve negative
-            // zero's sign bit in exits or `close_folded`.
-            let start_bits = self.f.bits(start);
-            let neg_zero = self.iconst(i64::MIN);
-            self.prove(Cc::Ne, start_bits, neg_zero, entry);
+            // zero's sign bit in exits or `close_folded`. A start that an
+            // array holds to slot 1 or above (a check below with no shift
+            // and no offset above zero: `first >= 1`) is not zero, and the
+            // test would cost every entry of a short inner loop three
+            // instructions (control/short_inner 2.2%).
+            let above_zero = plan
+                .checks
+                .iter()
+                .any(|check| check.induction == index && check.shift.is_none() && check.low <= 0);
+            if !above_zero {
+                let start_bits = self.f.bits(start);
+                let neg_zero = self.iconst(i64::MIN);
+                self.prove(Cc::Ne, start_bits, neg_zero, entry);
+            }
             if !has_checks {
                 #[allow(clippy::cast_possible_truncation, reason = "2^40")]
                 let most = MAX_INTEGER_BOUND as i64;
