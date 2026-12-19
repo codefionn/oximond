@@ -14712,8 +14712,8 @@ impl Recorder {
                     && self.gmatch_controls.is_empty())
                 .then_some((before, *prev_words, map))
             });
-            let root_registers = match before {
-                Some((before, prev_words, map)) => RegisterMap::made_like(map, |run, entries| {
+            let root_registers = if let Some((before, prev_words, map)) = before {
+                RegisterMap::made_like(map, |run, entries| {
                     let first = run * REGISTER_RUN;
                     let registers = first..first + entries.len();
                     let kept = run_bits(obs_words, run) == run_bits(prev_words, run)
@@ -14737,18 +14737,17 @@ impl Recorder {
                         )?;
                     }
                     Ok(false)
-                })?,
-                None => {
-                    let entries = map_registers(
-                        &recorded.regs,
-                        at,
-                        recorded.pending,
-                        recorded.held,
-                        values,
-                        (&mut named, &recorded.virtuals),
-                    )?;
-                    builder.register_map(0, &entries)
-                }
+                })?
+            } else {
+                let entries = map_registers(
+                    &recorded.regs,
+                    at,
+                    recorded.pending,
+                    recorded.held,
+                    values,
+                    (&mut named, &recorded.virtuals),
+                )?;
+                builder.register_map(0, &entries)
             };
             #[cfg(debug_assertions)]
             assert!(

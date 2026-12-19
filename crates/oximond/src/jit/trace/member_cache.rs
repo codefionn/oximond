@@ -180,6 +180,9 @@ fn weight(ir: &TraceIr) -> usize {
 }
 
 /// Source IR held by a cached member without forcing a deep clone on cache miss.
+// A box around the owned trace would cost every miss an allocation, which
+// is what holding the source this way avoids. The cache holds few entries.
+#[allow(clippy::large_enum_variant)]
 enum CachedSource {
     Owned(TraceIr),
     Root(Arc<TraceIr>),

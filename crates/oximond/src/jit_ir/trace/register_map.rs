@@ -239,14 +239,13 @@ impl RegisterMap {
                 }
             } else {
                 let made = Arc::new(padded(chunk));
-                match &mut runs {
-                    Some(runs) => runs.push(made),
-                    None => {
-                        let mut copied = Vec::with_capacity(previous.runs.len());
-                        copied.extend_from_slice(&previous.runs[..run]);
-                        copied.push(made);
-                        runs = Some(copied);
-                    }
+                if let Some(runs) = &mut runs {
+                    runs.push(made);
+                } else {
+                    let mut copied = Vec::with_capacity(previous.runs.len());
+                    copied.extend_from_slice(&previous.runs[..run]);
+                    copied.push(made);
+                    runs = Some(copied);
                 }
             }
         }
@@ -281,14 +280,13 @@ impl RegisterMap {
                 }
             } else {
                 let made = Arc::new(made);
-                match &mut runs {
-                    Some(runs) => runs.push(made),
-                    None => {
-                        let mut copied = Vec::with_capacity(previous.runs.len());
-                        copied.extend_from_slice(&previous.runs[..run]);
-                        copied.push(made);
-                        runs = Some(copied);
-                    }
+                if let Some(runs) = &mut runs {
+                    runs.push(made);
+                } else {
+                    let mut copied = Vec::with_capacity(previous.runs.len());
+                    copied.extend_from_slice(&previous.runs[..run]);
+                    copied.push(made);
+                    runs = Some(copied);
                 }
             }
         }

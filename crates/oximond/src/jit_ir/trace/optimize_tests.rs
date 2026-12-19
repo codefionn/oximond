@@ -10,9 +10,9 @@ use super::super::reference::{Evaluation, ForcedExit, Outcome, evaluate, evaluat
 use super::super::snapshot::*;
 use super::super::verify::TraceVerifyError;
 use super::{
-    Draft, OptimizeLevel, OptimizeOptions, OptimizeStats, TreeWrites, eliminate_copies,
-    eliminate_dead_code, eliminate_guards, fold_constants, hoist_invariants, number_values,
-    optimize_pipeline, optimize_trace, optimize_with,
+    Draft, OptimizeLevel, OptimizeOptions, OptimizeStats, PassTargets, TreeWrites,
+    eliminate_copies, eliminate_dead_code, eliminate_guards, fold_constants, hoist_invariants,
+    number_values, optimize_pipeline, optimize_trace, optimize_with, run_passes,
 };
 use crate::compat::FloatModulo;
 use crate::jit_ir::Comparison;
@@ -3027,6 +3027,64 @@ fn all_option_sets() -> [OptimizeOptions; 4] {
             ..OptimizeOptions::for_level(OptimizeLevel::Optimized)
         },
     ]
+}
+
+/// The names of the passes [`run_passes`] steps through at the optimized
+/// level when constant folding alone changes something, in the first round.
+fn passes_after_one_fold(full_rounds: bool) -> Vec<&'static str> {
+    let options = OptimizeOptions::for_level(OptimizeLevel::Optimized);
+    let targets = PassTargets {
+        loads: false,
+        concat_len: false,
+        slices: false,
+    };
+    let mut names = Vec::new();
+    run_passes(
+        &options,
+        &TreeWrites::default(),
+        targets,
+        full_rounds,
+        &mut |name, _| {
+            let first_fold = name == "constant-folding" && !names.contains(&name);
+            names.push(name);
+            u32::from(first_fold)
+        },
+    );
+    names
+}
+
+/// The rounds the pipeline runs stop after a round in which only constant
+/// folding changed the trace. The reference rounds debug builds hold every
+/// trace against do not: they run every pass again, copy elimination and
+/// the string passes included, until a whole round changes nothing. A
+/// skipped pass that would have changed the trace then shows as a
+/// difference (see `optimize_pipeline`).
+#[test]
+fn the_reference_rounds_run_what_the_short_rounds_skip() {
+    assert_eq!(
+        passes_after_one_fold(false),
+        [
+            "copy-elimination",
+            "constant-folding",
+            "guard-elimination",
+            "value-numbering",
+            "dead-code",
+            "invariant-code-motion",
+        ]
+    );
+    let round = [
+        "copy-elimination",
+        "constant-folding",
+        "guard-elimination",
+        "value-numbering",
+        "concat-length",
+        "substrings",
+        "dead-code",
+    ];
+    let mut reference = round.to_vec();
+    reference.extend(round);
+    reference.push("invariant-code-motion");
+    assert_eq!(passes_after_one_fold(true), reference);
 }
 
 #[test]
