@@ -830,3 +830,51 @@ return out
 ",
     ));
 }
+
+#[test]
+fn a_boolean_fill_beside_a_second_store_keeps_the_border() {
+    // Each loop fills booleans into the nil slots past the border of a list
+    // while a second store, through the same name or another name of the
+    // table, writes the border slot and moves the border into the range the
+    // fill writes. The fast fill of a loop with one array store skips the
+    // border's upkeep, and a loop with more than one store takes the checked
+    // fill. `#t`, the contents and the key order are the interpreter's.
+    assert_native(&run_each(
+        r"
+local function make(border)
+  local t = {}
+  for i = 1, 96 do t[i] = i end
+  for i = 96, border + 1, -1 do t[i] = nil end
+  return t
+end
+local loops = {
+  function(t, u, n) for i = 1, n do u[10 + i] = i; t[11 + i] = true end end,
+  function(t, u, n) for i = 1, n do t[11 + i] = true; u[10 + i] = i end end,
+  function(t, u, n) for i = 1, n do u[10 + i] = false; t[11 + i] = true end end,
+  function(t, u, n) for i = 1, n do u[10 + i] = i; t[13 + i] = true end end,
+  function(t, u, n) for i = 1, n do u[10 + i] = i; t[11 + i] = true; t[12 + i] = false end end,
+  function(t, u, n) for i = 1, n do u[10 + i] = i; t[70 - i] = true end end,
+  function(t, u, n)
+    local i = 1
+    while i <= n do u[10 + i] = i * 0.5; t[11 + i] = (i % 2 == 0); i = i + 1 end
+  end,
+  function(t, u, n) for i = n, 1, -1 do t[11 + i] = true; u[10 + i] = i end end,
+}
+local out = 0
+for which = 1, #loops do
+  local loop = loops[which]
+  for round = 1, 96 do
+    local t = make(10)
+    -- Mostly one table under two names, sometimes two tables, sometimes a
+    -- border the fill starts on.
+    local u = t
+    if round % 5 == 0 then u = make(10) end
+    if round % 7 == 0 then t = make(11); u = t end
+    loop(t, u, 30 + round % 9)
+    out = (out * 31 + #t * 7 + #u + sig(t, 96) + sig(u, 96) * 3 + count(t) + order(u)) % 1000003
+  end
+end
+return out
+",
+    ));
+}
