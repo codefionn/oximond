@@ -4526,6 +4526,46 @@ impl InstalledTrace {
         &self.ir
     }
 
+    /// Whether the side `key` names is a side of a side that starts where
+    /// the root's loop ends by its closing branch: the guard it continues
+    /// is its parent's copy of that branch's test, in the root frame, and
+    /// its failure resumes right behind the branch. The scout for the code
+    /// beyond the nest follows the interpreter from exactly there (see
+    /// `Scout::observe`).
+    pub(super) fn continues_latch_exit(&self, key: &SideKey) -> bool {
+        let Some(latch) =
+            self.ir
+                .poll_snapshot
+                .and_then(|poll| match self.ir.snapshots[poll.index()].phase {
+                    SnapshotPhase::After { pc, .. } => Some(pc),
+                    SnapshotPhase::Before { .. } => None,
+                })
+        else {
+            return false;
+        };
+        let Some(parent) = key
+            .parent
+            .and_then(|parent| self.ir.sides.get(parent as usize))
+        else {
+            return false;
+        };
+        parent
+            .ir
+            .guards
+            .iter()
+            .find(|guard| guard.origin == key.origin)
+            .is_some_and(|guard| {
+                let snapshot = &parent.ir.snapshots[guard.snapshot.index()];
+                guard.site.frame == FrameId(0)
+                    && snapshot.frames.len() == 1
+                    && snapshot.phase
+                        == SnapshotPhase::After {
+                            pc: latch,
+                            successor: latch + 1,
+                        }
+            })
+    }
+
     /// The profile the trace was recorded under.
     pub(super) const fn profile(&self) -> Option<CompatibilityProfile> {
         self.profile

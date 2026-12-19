@@ -104,3 +104,117 @@ fn the_short_loop_changing_length_leaves_at_its_step() {
          return math.floor(total * 1000), count",
     );
 }
+
+/// The trace statistics of `source` traced in `profile`, after checking the
+/// outcome against the interpreter's.
+fn traced(profile: CompatibilityProfile, source: &str) -> oximond::vm::TraceStatistics {
+    let (expected, _) = outcome(profile, ExecutionMode::Interpreter, source);
+    let (actual, lua) = outcome(profile, ExecutionMode::Tracing, source);
+    assert_eq!(actual, expected, "{profile:?} {source}");
+    assert!(expected.is_ok(), "{profile:?} {expected:?}");
+    lua.vm().jit_statistics().trace
+}
+
+/// A nest whose inner loop leaves through a side on most outer trips (the
+/// `break` below) and through its own closing branch on the others. The
+/// outer side that leaves by the closing branch of the side's copy of the
+/// loop is then a side of a side, and the loop after the nest is reached
+/// from its guard at the outer loop's latch. That guard's side has to end in
+/// front of the loop, which only the scout behind an outer side arranges: an
+/// ordinary side recording aborts at the loop every time and leaves the exit
+/// to the interpreter, twice a call.
+const NEST_LEFT_THROUGH_A_SIDE: &str = "
+    local items = {}
+    for i = 1, 6 do items[i] = {x = i, v = i * 0.5, n = (i % 3 == 0) and 28 or 40} end
+    local tail = {}
+    for i = 1, 150 do tail[i] = i * 0.25 end
+    local function step(dt)
+        for i = 1, #items do
+            local a = items[i]
+            for j = 1, a.n do
+                if j % 8 == 5 then
+                    a.v = a.v + dt
+                    if j > 30 then break end
+                else
+                    a.v = a.v + j * dt * 0.001
+                end
+            end
+        end
+        BEYOND
+    end
+    for _ = 1, CALLS do step(0.001) end
+    local total = 0
+    for i = 1, #items do total = total + items[i].x + items[i].v end
+    return math.floor(total * 1000)";
+
+/// Checks that `beyond`, the code after the nest of
+/// [`NEST_LEFT_THROUGH_A_SIDE`], runs in native code in every profile: the
+/// tree is entered far less often than the function is called.
+fn assert_descendant_beyond(beyond: &str) {
+    const CALLS: u64 = 2000;
+    let source = NEST_LEFT_THROUGH_A_SIDE
+        .replace("BEYOND", beyond)
+        .replace("CALLS", &CALLS.to_string());
+    for profile in PROFILES {
+        let stats = traced(profile, &source);
+        assert!(
+            stats.native_entries > 0 && stats.native_entries * 4 < CALLS,
+            "{profile:?}: {} native entries in {CALLS} calls, {stats:?}",
+            stats.native_entries
+        );
+    }
+}
+
+#[test]
+fn a_long_loop_after_a_nest_left_through_a_side_of_a_side_runs_native() {
+    assert_descendant_beyond(
+        "local sum = 0
+         for i = 1, #tail do sum = sum + tail[i] * dt end
+         items[1].x = items[1].x + sum",
+    );
+}
+
+#[test]
+fn a_while_loop_after_a_nest_left_through_a_side_of_a_side_runs_native() {
+    assert_descendant_beyond(
+        "local i = 1
+         while i <= #items do
+             local a = items[i]
+             a.x = a.x + a.v * dt
+             i = i + 1
+         end
+         return i",
+    );
+}
+
+/// The plain nest of `algorithm/nbody`: the side that returns into the
+/// caller and comes round to the nest again is a side of the loop side after
+/// the nest. Its guards sit at the same instructions as the outer side's,
+/// but the run never fails them there, so a scout behind it would record
+/// the code after the nest a second time, as sides nothing enters. The tree
+/// keeps the four sides the run takes.
+#[test]
+fn the_side_that_returns_to_the_caller_gets_no_second_copy_of_the_code_after_the_nest() {
+    let source = "local items = {}
+         for i = 1, 6 do items[i] = {x = i, v = i * 0.5} end
+         local function step(dt)
+             for i = 1, #items do
+                 local a = items[i]
+                 for j = i + 1, #items do
+                     local b = items[j]
+                     a.v = a.v + (b.x - a.x) * dt
+                 end
+             end
+             for i = 1, #items do
+                 local a = items[i]
+                 a.x = a.x + a.v * dt
+             end
+         end
+         for _ = 1, 12000 do step(0.001) end
+         local total = 0
+         for i = 1, #items do total = total + items[i].x + items[i].v end
+         return math.floor(total * 1000)";
+    let stats = traced(CompatibilityProfile::Lua51, source);
+    assert_eq!((stats.side_installs, stats.loop_sides), (4, 1), "{stats:?}");
+    assert!(stats.native_entries < 100, "{stats:?}");
+}

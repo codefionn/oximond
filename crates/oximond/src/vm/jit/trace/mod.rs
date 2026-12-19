@@ -5664,15 +5664,24 @@ impl TracePolicy {
         }
         // A side that ended in front of a loop: the loop is recorded next,
         // from the state the side's exit restores, so that both join the
-        // tree in one compile. An outer side of the root that leaves the
-        // outermost loop around the root likewise gets the code beyond that
-        // loop, when the loop is nearly done. Only a direct side of the root
-        // (`parent.is_none()`) starts at `(root.latch, root.latch + 1)`, which
-        // is what the beyond-side scout watches; scouting a descendant or
-        // caller-returning side would match the root's outer loop against the
-        // descendant's guards and record unreachable duplicates.
-        let beyond = (target.key.parent.is_none()
-            && recorder.returned_into().is_none()
+        // tree in one compile. An outer side that leaves the outermost loop
+        // around the root likewise gets the code beyond that loop, when the
+        // loop is nearly done. The scout that finds where that code starts
+        // follows the interpreter from the root loop's exit by its closing
+        // branch (`Scout::observe`), so it is armed only behind a side whose
+        // path it can be on: a side of the root, or a side of a side that
+        // continues that side's copy of the closing branch (the inner loop
+        // ran through a side on its last trip). Any other side of a side,
+        // and one that returned into the caller, starts somewhere else: the
+        // scout would hold the outer side's failures against its guards and
+        // record the code beyond the nest again, as sides the run never
+        // enters (two of them on `algorithm/nbody`). Without the scout the
+        // guard at the outer latch gets an ordinary side, which cannot end
+        // in front of a loop: with a loop behind the nest it aborts every
+        // time and the exit stays the interpreter's.
+        let scouted = recorder.returned_into().is_none()
+            && (target.key.parent.is_none() || trace.continues_latch_exit(&target.key));
+        let beyond = (scouted
             && closed.entered_loop.is_none()
             && recorder.captured().is_empty()
             && self.compile)
