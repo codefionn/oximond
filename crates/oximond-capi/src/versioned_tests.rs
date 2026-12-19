@@ -1617,7 +1617,7 @@ fn a_host_that_never_runs_lua_holds_at_most_lent_max_strings() {
             let text = format!("p{index}");
             lua_pushlstring(l, text.as_ptr().cast(), text.len());
             let pointer = lua_tolstring(l, -1, ptr::null_mut());
-            lua_settop(l, -2);
+            pop_one(l);
             assert_eq!(CStr::from_ptr(pointer).to_bytes(), text.as_bytes());
         }
         assert_eq!(shared(l).lent.len(), LENT_MAX);
