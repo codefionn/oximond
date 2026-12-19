@@ -864,6 +864,27 @@ const fn joining_hot_costs_less(tree: u64, waiting: u64) -> bool {
     waiting > 0 && tree * MIR_TREE_COST_PER_OP <= APART_FIXED_COST + waiting * APART_COST_PER_OP
 }
 
+/// Whether a tree of `tree` operations takes in the `waiting` operations of
+/// its queued sides, for a side whose guard is `rare` or not (see
+/// `InstalledTrace::joins_for_less`). A rare guard's side is weighed without
+/// [`APART_FIXED_COST`]: it stays apart unless the tree is small beside it,
+/// so that it does not pull its cold values into the hot loop.
+const fn joining_costs_less_for(tree: u64, waiting: u64, rare: bool) -> bool {
+    if rare {
+        joining_costs_less(tree, waiting)
+    } else {
+        joining_hot_costs_less(tree, waiting)
+    }
+}
+
+/// Whether a guard that failed `hits` times in `iterations` of its tree is
+/// rare: fewer than one failure in [`LINKED_RARITY`] iterations, over at
+/// least [`RARITY_EVIDENCE_ITERATIONS`] of them. A tree that ran fewer says
+/// nothing about how often a guard fails.
+const fn guard_is_rare(hits: u64, iterations: u64) -> bool {
+    iterations >= RARITY_EVIDENCE_ITERATIONS && hits * LINKED_RARITY <= iterations
+}
+
 #[cfg(test)]
 #[test]
 fn a_tree_joins_its_sides_only_while_it_is_small_beside_them() {
@@ -880,6 +901,92 @@ fn a_tree_joins_its_sides_only_while_it_is_small_beside_them() {
     assert!(!joining_costs_less(58, 0));
 }
 
+/// The edge of [`joining_costs_less`], the rule of a rare guard's side: a
+/// tree joins while it has at most 20 operations for every 7 waiting
+/// ([`APART_COST_PER_OP`] over [`MIR_TREE_COST_PER_OP`]).
+#[cfg(test)]
+#[test]
+fn a_rare_side_joins_up_to_twenty_tree_operations_for_seven_waiting() {
+    assert_eq!(MIR_TREE_COST_PER_OP * 20, APART_COST_PER_OP * 7);
+    assert!(joining_costs_less(20, 7));
+    assert!(!joining_costs_less(21, 7));
+    assert!(joining_costs_less(40, 14));
+    assert!(!joining_costs_less(41, 14));
+    // `opt/cold_recovery` at scale 3: a tree of 43 operations, 15 of them
+    // the recovery side, whose guard failed 16 times in 15 919 iterations.
+    // It stays apart by one operation: joined, its cold values ran in the
+    // hot loop and the row cost 25% more.
+    assert!(guard_is_rare(16, 15_919));
+    assert!(!joining_costs_less_for(43, 15, true));
+    assert!(joining_costs_less_for(42, 15, true));
+    // The same side behind a guard that is not rare would join.
+    assert!(joining_costs_less_for(43, 15, false));
+}
+
+/// The edge of [`joining_hot_costs_less`], the rule of any other side: the
+/// compile apart costs [`APART_FIXED_COST`] before its first operation.
+#[cfg(test)]
+#[test]
+fn a_hot_side_joins_up_to_the_fixed_cost_of_its_compile_apart() {
+    // One operation waiting: 1.5M + 40k pays for a tree of 110.
+    assert_eq!(
+        (APART_FIXED_COST + APART_COST_PER_OP) / MIR_TREE_COST_PER_OP,
+        110
+    );
+    assert!(joining_hot_costs_less(110, 1));
+    assert!(!joining_hot_costs_less(111, 1));
+    // Nothing waiting: nothing to join, whatever the fixed cost.
+    assert!(!joining_hot_costs_less(1, 0));
+    assert!(!joining_hot_costs_less(0, 0));
+    // `algorithm/nbody` at scale 3: 177 operations, 51 of them waiting,
+    // behind a guard that is not rare. The fixed cost is what joins them:
+    // without it the side compiled apart in Cranelift for 2.4M.
+    assert!(joining_costs_less_for(177, 51, false));
+    assert!(!joining_costs_less(177, 51));
+    // The largest tree those 51 operations join.
+    assert!(joining_hot_costs_less(252, 51));
+    assert!(!joining_hot_costs_less(253, 51));
+    // `opt/closure_protos`: sides of 33 operations join one after another
+    // until the tree has 198, and the next (231) compiles apart.
+    assert!(joining_hot_costs_less(198, 33));
+    assert!(!joining_hot_costs_less(231, 33));
+    // `mineclonia/open_results`: 282 of 349 operations waiting join by
+    // either rule.
+    assert!(joining_hot_costs_less(349, 282));
+    assert!(joining_costs_less(349, 282));
+    // Whatever joins as rare joins as hot too. A tree has its root's
+    // operations at least.
+    for tree in 1..400 {
+        for waiting in 0..120 {
+            assert!(
+                !joining_costs_less(tree, waiting) || joining_hot_costs_less(tree, waiting),
+                "{tree} {waiting}"
+            );
+        }
+    }
+}
+
+/// The hot and rare split of `InstalledTrace::joins_for_less`: a guard is
+/// rare with at most one failure in [`LINKED_RARITY`] iterations, and only
+/// once the tree ran [`RARITY_EVIDENCE_ITERATIONS`].
+#[cfg(test)]
+#[test]
+fn a_guard_is_rare_only_with_evidence_and_few_failures() {
+    assert_eq!((LINKED_RARITY, RARITY_EVIDENCE_ITERATIONS), (512, 2_048));
+    // Too few iterations say nothing, even with no failure at all.
+    assert!(!guard_is_rare(0, 0));
+    assert!(!guard_is_rare(0, 2_047));
+    assert!(guard_is_rare(0, 2_048));
+    // Four failures in 2 048 iterations is one in 512.
+    assert!(guard_is_rare(4, 2_048));
+    assert!(!guard_is_rare(5, 2_048));
+    assert!(guard_is_rare(5, 2_560));
+    assert!(!guard_is_rare(5, 2_559));
+    // `opt/cold_recovery`'s guard, and one twice as busy.
+    assert!(guard_is_rare(16, 15_919));
+    assert!(guard_is_rare(31, 15_919));
+    assert!(!guard_is_rare(32, 15_919));
+}
 /// A guard that fails less often than once in this many iterations of the
 /// tree may take a side compiled apart that links back to the loop. A call of
 /// such a side costs the tree [`CHILD_CALL_COST`] instructions where an inline
@@ -3180,11 +3287,13 @@ impl InstalledTrace {
             .sum();
         let tree =
             ops(&self.ir) + self.ir.sides.iter().map(|side| ops(&side.ir)).sum::<u64>() + waiting;
-        if rare {
-            joining_costs_less(tree, waiting)
-        } else {
-            joining_hot_costs_less(tree, waiting)
+        let joins = joining_costs_less_for(tree, waiting, rare);
+        if debug_env::trace() {
+            eprintln!(
+                "jit-trace: a tree of {tree} operations, {waiting} of them waiting, rare {rare}: joins {joins}"
+            );
         }
+        joins
     }
 
     /// Whether the first queued side may be compiled apart from the tree
@@ -3451,7 +3560,7 @@ impl InstalledTrace {
         let hits = u64::from(self.exit_hits[exit]);
         let iterations = self.iterations.saturating_sub(self.hits_since);
         let seen = iterations >= RARITY_EVIDENCE_ITERATIONS;
-        let rare = seen && hits * LINKED_RARITY <= iterations;
+        let rare = guard_is_rare(hits, iterations);
         if join && self.joins_for_less(rare) {
             return Err("the tree compiles again with it for less than it costs apart");
         }
