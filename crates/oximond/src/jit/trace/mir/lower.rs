@@ -577,6 +577,11 @@ struct FastLoop {
     /// border outside the loop's slot range in [`Lowerer::range_checks`], so
     /// any non-reference slot (`tag < STRING`) can be overwritten in place.
     proven_fill: Vec<u32>,
+    /// Non-induction integer keys `(binding, key)` of the form
+    /// `(x % K) + c` (`K > 0`, `c >= 1`) whose upper bound `K + c - 1 <= len`
+    /// was proved once in [`Lowerer::range_checks`], so the per-iteration
+    /// `Ult` bounds check is elided in the fast loop.
+    bounded_keys: Vec<(u32, ValueId)>,
     /// The loop's header is lowered: accesses with proven keys skip their
     /// bounds checks.
     active: bool,
@@ -824,6 +829,123 @@ fn bound_compare(
 
 /// The induction the fast loop can close on, with the guard that holds it to
 /// its bound: see [`Lowerer::fold_candidate`].
+/// If `key` is an integer expression of the form `(x % K) + c` where `K > 0`
+/// and `c >= 1`, returns the inclusive upper bound `K + c - 1` on `key` (so
+/// `0 <= key - 1 < K + c - 1`). Lua's integer floor modulo with a positive
+/// divisor always produces a value in `0..=K-1`.
+fn bounded_key_upper(ir: &TraceIr, key: ValueId) -> Option<i64> {
+    if ir.value_type(key) != Some(TraceType::Integer) {
+        return None;
+    }
+    let TraceOp::Arithmetic {
+        op: ArithmeticOp::Add,
+        left,
+        right,
+    } = defining_op(ir, key)?
+    else {
+        return None;
+    };
+    let int_const = |v: ValueId| match defining_op(ir, v) {
+        Some(TraceOp::Constant(TraceScalar::Integer(n))) => Some(*n),
+        _ => None,
+    };
+    let (base, addend) = match (int_const(*left), int_const(*right)) {
+        (None, Some(c)) if c >= 1 => (*left, c),
+        (Some(c), None) if c >= 1 => (*right, c),
+        _ => return None,
+    };
+    let TraceOp::Arithmetic {
+        op: ArithmeticOp::Modulo,
+        right: divisor,
+        ..
+    } = defining_op(ir, base)?
+    else {
+        return None;
+    };
+    let k = int_const(*divisor)?;
+    if k <= 0 {
+        return None;
+    }
+    let upper = k.checked_add(addend - 1)?;
+    (upper <= MAX_RANGE_TERM).then_some(upper)
+}
+
+/// Marks integer `x + c` instructions (where `c` is a constant) cold when they
+/// are only read by exit snapshots and as the `key` of `ArrayLoad`/`NumberLoad`/
+/// `ArrayStore` (where [`Lowerer::index_checked`] unwraps `sum_with_constant`
+/// directly without reading the sum in the loop).
+fn mark_cold_key_adds(ir: &TraceIr, seed: &[ValueId], cold: &mut [bool], used_hot: &mut Vec<bool>) {
+    used_hot.clear();
+    used_hot.resize(ir.values.len(), false);
+    for &v in seed {
+        used_hot[v.index()] = true;
+    }
+    match &ir.terminator {
+        TraceTerminator::LoopBack { args } | TraceTerminator::TailCall { args, .. } => {
+            for &arg in args {
+                used_hot[arg.index()] = true;
+            }
+        }
+        TraceTerminator::Return { value } => {
+            if let Some(v) = value {
+                used_hot[v.index()] = true;
+            }
+        }
+        TraceTerminator::Link { snapshot } | TraceTerminator::LinkLoop { snapshot, .. } => {
+            ir.snapshots[snapshot.index()].for_each_value(|v| {
+                used_hot[v.index()] = true;
+            });
+        }
+        TraceTerminator::Exit { .. } => {}
+    }
+    for inst in &ir.body {
+        let skipped_key = match inst.op {
+            TraceOp::ArrayLoad {
+                key,
+                past_end: false,
+                ..
+            }
+            | TraceOp::NumberLoad { key, .. }
+            | TraceOp::ArrayStore { key, .. } => Some(key),
+            _ => None,
+        };
+        let mut seen = 0;
+        inst.op.operands(|op| {
+            if Some(op) == skipped_key {
+                seen += 1;
+            }
+        });
+        inst.op.operands(|op| {
+            if Some(op) != skipped_key || seen != 1 {
+                used_hot[op.index()] = true;
+            }
+        });
+    }
+    let is_int_const = |v: ValueId| {
+        matches!(
+            defining_op(ir, v),
+            Some(TraceOp::Constant(TraceScalar::Integer(_)))
+        )
+    };
+    for inst in &ir.body {
+        let Some(result) = inst.result else {
+            continue;
+        };
+        if used_hot[result.index()] || ir.value_type(result) != Some(TraceType::Integer) {
+            continue;
+        }
+        if let TraceOp::Arithmetic {
+            op: ArithmeticOp::Add,
+            left,
+            right,
+        } = inst.op
+            && (is_int_const(left) ^ is_int_const(right))
+        {
+            cold[result.index()] = true;
+        }
+    }
+}
+
 fn fold_candidate_of(
     ir: &TraceIr,
     plan: &RangePlan,
@@ -1447,6 +1569,7 @@ impl<'a> Lowerer<'a, '_> {
             &mut self.s.cold,
             &mut hot,
         );
+        mark_cold_key_adds(ir, &[], &mut self.s.cold, &mut hot);
         self.s.hot = hot;
     }
 
@@ -1592,6 +1715,7 @@ impl<'a> Lowerer<'a, '_> {
                 break;
             }
         }
+        mark_cold_key_adds(ir, &seed, &mut self.s.cold_fast, &mut hot);
         self.s.hot = hot;
         dropped
     }
@@ -3735,6 +3859,7 @@ impl<'a> Lowerer<'a, '_> {
             self.prove(limit.cc, copy_start, limit.at_start, entry);
         }
         let proven_fill = self.prove_fast_fills(&plan, &shadows, entry)?;
+        let bounded_keys = self.prove_bounded_keys(&plan, entry)?;
         Ok(FastLoop {
             plan,
             shadows,
@@ -3750,10 +3875,70 @@ impl<'a> Lowerer<'a, '_> {
                 .map(|(shift, _, integer)| (shift, integer))
                 .collect(),
             proven_fill,
+            bounded_keys,
             active: false,
             scaled: Vec::new(),
             stepped: Vec::new(),
         })
+    }
+
+    /// In [`Lowerer::range_checks`]: for a non-resizing tree, finds integer
+    /// keys of the form `(x % K) + c` (`K > 0`, `c >= 1`, `K + c - 1 <= MAX_RANGE_TERM`)
+    /// on `ArrayLoad`/`NumberLoad`/`ArrayStore`, proves `words.len >= K + c - 1`
+    /// once before the loop, and returns the proven `(binding, key)` pairs so
+    /// [`Self::index_checked`] can skip the per-iteration `Ult` bounds guard.
+    fn prove_bounded_keys(
+        &mut self,
+        plan: &RangePlan,
+        entry: (u32, u32),
+    ) -> Res<Vec<(u32, ValueId)>> {
+        if self.member != 0 || self.lazy || self.moves_words_somewhere() {
+            return Ok(Vec::new());
+        }
+        let ir = self.ir;
+        let mut max_by_binding: Vec<(u32, i64)> = Vec::new();
+        let mut keys: Vec<(u32, ValueId)> = Vec::new();
+        for inst in &ir.body {
+            let (binding, key) = match inst.op {
+                TraceOp::ArrayLoad {
+                    binding,
+                    key,
+                    past_end: false,
+                    ..
+                }
+                | TraceOp::NumberLoad { binding, key, .. }
+                | TraceOp::ArrayStore { binding, key, .. } => (binding, key),
+                _ => continue,
+            };
+            if !self.members[0].ir.bindings[binding as usize].is_array()
+                || plan.key(binding, key).is_some()
+            {
+                continue;
+            }
+            let Some(upper) = bounded_key_upper(ir, key) else {
+                continue;
+            };
+            if let Some(slot) = max_by_binding.iter_mut().find(|(b, _)| *b == binding) {
+                slot.1 = slot.1.max(upper);
+            } else {
+                max_by_binding.push((binding, upper));
+            }
+            if !keys.contains(&(binding, key)) {
+                keys.push((binding, key));
+            }
+        }
+        let mut proved_bindings: Vec<u32> = Vec::new();
+        for (binding, upper) in max_by_binding {
+            let words = self.words_of(binding)?;
+            if words.len == NONE {
+                continue;
+            }
+            let bound = self.iconst(upper);
+            self.prove(Cc::Uge, words.len, bound, entry);
+            proved_bindings.push(binding);
+        }
+        keys.retain(|(binding, _)| proved_bindings.contains(binding));
+        Ok(keys)
     }
 
     /// The guards of the root's body that hold the next value of a float
@@ -6529,6 +6714,17 @@ impl<'a> Lowerer<'a, '_> {
     /// side's copy for the guarded loop, which a slot of another type enters,
     /// would run the rest of the loop with the checks.
     fn index_within(&mut self, words: Words, key: ValueId, guard: GuardId, shift: u32) -> Res<Off> {
+        self.index_within_binding(None, words, key, guard, shift)
+    }
+
+    fn index_within_binding(
+        &mut self,
+        binding: Option<u32>,
+        words: Words,
+        key: ValueId,
+        guard: GuardId,
+        shift: u32,
+    ) -> Res<Off> {
         let miss = self.member == 0 && self.slow && self.s.proven_guards.contains(&guard.index());
         // Only a key the induction has yet to bring into the array is worth
         // the checks again: below slot 1 for one that moves up, past the
@@ -6541,7 +6737,15 @@ impl<'a> Lowerer<'a, '_> {
             .iter()
             .find(|(proven, _)| miss && *proven == key.index())
             .map(|(_, upward)| *upward);
-        self.index_checked(words, key, guard, shift, upward)
+        let bounded = binding.is_some_and(|binding| {
+            self.member == 0
+                && !self.slow
+                && self
+                    .fast
+                    .as_ref()
+                    .is_some_and(|fast| fast.active && fast.bounded_keys.contains(&(binding, key)))
+        });
+        self.index_checked(words, key, guard, shift, upward, bounded)
     }
 
     /// [`Self::index_within`]; `behind` is the direction of the induction
@@ -6554,6 +6758,7 @@ impl<'a> Lowerer<'a, '_> {
         guard: GuardId,
         shift: u32,
         behind: Option<bool>,
+        bounded: bool,
     ) -> Res<Off> {
         let constant_slot = match self.s.konst[key.index()] {
             Some(TraceScalar::Float(number))
@@ -6614,7 +6819,9 @@ impl<'a> Lowerer<'a, '_> {
                 self.key_miss = false;
                 came?;
             }
-            self.guard_cc(Cc::Ult, index, words.len, guard)?;
+            if !bounded {
+                self.guard_cc(Cc::Ult, index, words.len, guard)?;
+            }
             index
         };
         if shift == 0 {
@@ -6659,7 +6866,7 @@ impl<'a> Lowerer<'a, '_> {
             }
             _ => match self.proven_off(binding, key, guard)? {
                 Some(off) => off,
-                None => self.index_within(words, key, guard, 4)?,
+                None => self.index_within_binding(Some(binding), words, key, guard, 4)?,
             },
         };
         let tag = self.load8(words.base, off, 0);
@@ -6732,7 +6939,7 @@ impl<'a> Lowerer<'a, '_> {
         let words = self.words_of(binding)?;
         let off = match self.proven_off(binding, key, guard)? {
             Some(off) => off,
-            None => self.index_within(words, key, guard, 4)?,
+            None => self.index_within_binding(Some(binding), words, key, guard, 4)?,
         };
         let tag = self.load8(words.base, off, 0);
         let payload = i64::from(NATIVE_VALUE_PAYLOAD_OFFSET);

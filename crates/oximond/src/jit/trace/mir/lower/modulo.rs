@@ -66,6 +66,9 @@ impl Lowerer<'_, '_> {
         if !self.fused {
             return self.float_fmod_integral(left, right, helper);
         }
+        if fifty_four {
+            return self.float_fmod54(left, right, None);
+        }
         let (zero, limit) = (self.f.fconst(0.0), self.f.fconst(FLOAT_EXACT_LIMIT));
         let quotient = self.f.bin(Op::FDiv, left, right);
         let abs_quotient = self.un(Op::FAbs, Ty::F64, quotient);
@@ -105,6 +108,92 @@ impl Lowerer<'_, '_> {
         self.f
             .call_if_storing(Cc::Ne, (m, exact), helper, false, &[left, right], result_at);
         self.load_at(Ty::F64, self.control, Off::K(0), offset(word))
+    }
+
+    /// Fast Lua 5.4/5.5 floor-based FMA float remainder (`left % right`).
+    ///
+    /// On the common path (`|left / right| < 2^53` and `r * (right - r) > 0`),
+    /// `r = fnma(floor(left / right), right, left)` is the exact Lua 5.4
+    /// remainder in 10 instructions with no `FCopySign`, `FNeg`, selects, or
+    /// scratch store/load. Exact multiples (`r == 0.0`) and `r == right` with
+    /// `floor(q) == -1.0` are resolved inline off the fast path; remaining
+    /// edge cases call `trace_fmod54_bits`.
+    ///
+    /// When `integer_flag` is `Some(flag)` (for [`TraceOp::NumberModulo`]), a
+    /// zero result with `flag != 0` returns `+0.0` instead of `copysign(0.0,
+    /// left)` so integer remainders match `I2F(a % b)` bit-for-bit.
+    fn float_fmod54(&mut self, left: Val, right: Val, integer_flag: Option<Val>) -> Val {
+        let helper = trace_fmod54_bits as *const () as usize;
+        let (zero, limit) = (self.f.fconst(0.0), self.f.fconst(FLOAT_EXACT_LIMIT));
+        let quotient = self.f.bin(Op::FDiv, left, right);
+        let abs_quotient = self.un(Op::FAbs, Ty::F64, quotient);
+        let fl = self.un(Op::FFloor, Ty::F64, quotient);
+        let r = self.f.fnma(fl, right, left);
+        let diff = self.f.bin(Op::FSub, right, r);
+        let prod = self.f.bin(Op::FMul, r, diff);
+        let word = mem::offset_of!(TraceControl, scratch);
+        let result_at = Some(u32::try_from(word).expect("small"));
+
+        // Off-path 1: `!(prod > 0.0)` (exact multiple `r == 0`, `r == right`,
+        // underflow, NaN, inf, or wrong-sign rounding).
+        let open_nonpos = self.f.begin_if(Cc::Ngt, prod, zero);
+        // Handle when `|q| < 2^53`; otherwise `open_big` below calls the
+        // helper once.
+        let open_small = self.f.begin_if(Cc::Lt, abs_quotient, limit);
+        let open_zero = self.f.begin_if(Cc::Eq, r, zero);
+        let signed_zero = self.f.bin(Op::FCopySign, zero, left);
+        let zero_res = if let Some(flag) = integer_flag {
+            let izero = self.iconst(0);
+            self.f.select_any(Cc::Ne, flag, izero, zero, signed_zero)
+        } else {
+            signed_zero
+        };
+        let after_zero = self.f.end_if(open_zero, &[(zero_res, r)]);
+        // `r == right && fl == -1.0`: `-1 < a/b < 0` where `fl(a + b) == b`.
+        // Recompute `fl` here so the fast path drops `fl` at `fnma` and keeps
+        // `r` in place without a register copy.
+        let open_nonzero = self.f.begin_if(Cc::Ne, r, zero);
+        let q_slow = self.f.bin(Op::FDiv, left, right);
+        let fl_slow = self.un(Op::FFloor, Ty::F64, q_slow);
+        let neg_one = self.f.fconst(-1.0);
+        let (izero, ione) = (self.iconst(0), self.iconst(1));
+        let eq_b = self.f.select_any(Cc::Eq, r, right, ione, izero);
+        let fl_m1 = self.f.select_any(Cc::Eq, fl_slow, neg_one, eq_b, izero);
+        self.store_at(self.control, Off::K(0), offset(word), after_zero);
+        self.f.call_if_storing(
+            Cc::Eq,
+            (fl_m1, izero),
+            helper,
+            false,
+            &[left, right],
+            result_at,
+        );
+        let loaded = self.load_at(Ty::F64, self.control, Off::K(0), offset(word));
+        let after_nz = self.f.end_if(open_nonzero, &[(loaded, after_zero)]);
+        let after_small = self.f.end_if(open_small, &[(after_nz, r)]);
+        let res1 = self.f.end_if(open_nonpos, &[(after_small, r)]);
+
+        // Off-path 2: `!(|q| < 2^53)` (large quotient, zero divisor, inf, NaN).
+        let open_big = self.f.begin_if(Cc::Nlt, abs_quotient, limit);
+        self.f.call_if_storing(
+            Cc::Nlt,
+            (abs_quotient, limit),
+            helper,
+            false,
+            &[left, right],
+            result_at,
+        );
+        let loaded = self.load_at(Ty::F64, self.control, Off::K(0), offset(word));
+        let big_res = if let Some(flag) = integer_flag {
+            // For an integer pair with `|a/b| == 2^53` (e.g. `-2^53 % 1`),
+            // `fmod54` returns `-0.0` while integer `%` returns `+0.0`.
+            let izero = self.iconst(0);
+            let is_zero = self.f.select_any(Cc::Eq, loaded, zero, flag, izero);
+            self.f.select_any(Cc::Ne, is_zero, izero, zero, loaded)
+        } else {
+            loaded
+        };
+        self.f.end_if(open_big, &[(big_res, res1)])
     }
 
     /// The remainder where there is no fused multiply-add, as Cranelift's
@@ -160,6 +249,9 @@ impl Lowerer<'_, '_> {
         integer: ValueId,
     ) -> Res<Val> {
         let (l, r, flag) = (self.get(left)?, self.get(right)?, self.get(integer)?);
+        if self.fused && float == ArithmeticOp::ModuloWith(FloatModulo::Fmod54) {
+            return Ok(self.float_fmod54(l, r, Some(flag)));
+        }
         let zero = self.iconst(0);
         let open = self.f.begin_if(Cc::Ne, flag, zero);
         // Both are integers within 2^53 in magnitude, so the conversions are
