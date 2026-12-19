@@ -30,7 +30,7 @@ const ALL: [CompatibilityProfile; 6] = [
 /// Calls `run(t, a, lo, hi)` on a long table until its loop is compiled,
 /// then on tables of 15 lengths with 8 kinds of range each, and returns a
 /// hash of the results and of what the tables hold afterwards.
-const DRIVER: &str = r##"
+const DRIVER: &str = r"
         local function make(n)
             local t = {}
             for i = 1, n do t[i] = (i * 7) % 23 end
@@ -70,7 +70,7 @@ const DRIVER: &str = r##"
             end
         end
         return out
-"##;
+";
 
 fn outcome(profile: CompatibilityProfile, mode: ExecutionMode, source: &str) -> (String, u64) {
     let mut lua = Lua::builder()

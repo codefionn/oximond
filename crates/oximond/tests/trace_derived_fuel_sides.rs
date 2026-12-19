@@ -126,7 +126,7 @@ const COROUTINE: &str = r"
 /// Calls `g` through `pcall` with garbage made before each call, so entries
 /// run on the small budget of a pending collection, and with loops longer
 /// than that budget: the fast loop leaves by its poll exit and comes back.
-const PCALL_SHORT_FUEL: &str = r#"
+const PCALL_SHORT_FUEL: &str = r"
         local total, junk = 0, {}
         for k = 1, 260 do
             for j = 1, 40 do junk[j] = {k, j, tostring(k * j)} end
@@ -135,7 +135,7 @@ const PCALL_SHORT_FUEL: &str = r#"
             total = (total + (ok and v or -1)) % 1000003
         end
         return total
-"#;
+";
 
 #[test]
 fn a_side_on_the_fold_guard_takes_fuel_divided_by_an_odd_step() {
