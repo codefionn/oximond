@@ -4,6 +4,8 @@
 extern "C" void luaL_openlibs(lua_State *L);
 extern "C" void lua_enablereadonlytable(lua_State *L, int index, int enabled);
 extern "C" int lua_isreadonlytable(lua_State *L, int index);
+extern "C" lua_State *oximond_newstate_with_options(lua_Alloc allocator, void *data,
+                                                    int profile, int execution);
 
 #include <algorithm>
 #include <cstdint>
@@ -769,6 +771,83 @@ void c_coroutine_yield(lua_State *L)
     check(lua_gettop(L) == 0, "C yield test leaked values");
 }
 
+int yield_nothing(lua_State *L)
+{
+    return lua_yield(L, 0);
+}
+
+std::string nested_yield_report;
+
+// Calls the yielding C function under lua_pcall, from C.
+int pcall_yield_from_c(lua_State *L)
+{
+    lua_pushcfunction(L, yield_nothing);
+    const int status = lua_pcall(L, 0, 0, 0);
+    nested_yield_report = std::to_string(status) + ":" + (status == 0 ? "" : error(L));
+    lua_settop(L, 0);
+    lua_pushliteral(L, "done");
+    return 1;
+}
+
+// lua_yield from a C function that lua_pcall called fails, and the pcall
+// returns LUA_ERRRUN with the message of the profile and no position, as the
+// stock libraries do (checked against Lua 5.1.5 and LuaJIT 2.1): 5.1 raises
+// "attempt to yield across metamethod/C-call boundary" on the main thread and
+// in a coroutine alike, LuaJIT "attempt to yield across C-call boundary".
+void c_yield_under_pcall(int profile, const std::string &expected)
+{
+    lua_State *L = oximond_newstate_with_options(nullptr, nullptr, profile, 0);
+    check(L != nullptr, "could not create a state for the yield test");
+    try {
+        luaL_openlibs(L);
+        const std::string wanted = "2:" + expected;
+        const std::string name = "profile " + std::to_string(profile) + ": ";
+        // From the host, on the main thread: the direct C-to-C call.
+        lua_pushcfunction(L, yield_nothing);
+        int status = lua_pcall(L, 0, 0, 0);
+        std::string got = std::to_string(status) + ":" + error(L);
+        if (got != wanted)
+            throw std::runtime_error(name + "host pcall of a yielding C function gave " + got);
+        lua_settop(L, 0);
+        // With values under the callee and a message handler.
+        lua_pushcfunction(L, add);
+        lua_pushinteger(L, 7);
+        lua_pushcfunction(L, yield_nothing);
+        status = lua_pcall(L, 0, 0, 0);
+        got = std::to_string(status) + ":" + error(L);
+        if (got != wanted || lua_gettop(L) != 3 || lua_tointeger(L, 2) != 7)
+            throw std::runtime_error(name + "host pcall above other values gave " + got);
+        lua_settop(L, 0);
+        // From C called by Lua, on the main thread and in a coroutine.
+        lua_pushcfunction(L, pcall_yield_from_c);
+        lua_setglobal(L, "pcall_yield");
+        nested_yield_report.clear();
+        run(L, "assert(pcall_yield() == 'done')");
+        if (nested_yield_report != wanted)
+            throw std::runtime_error(name + "nested pcall on the main thread gave " +
+                                     nested_yield_report);
+        nested_yield_report.clear();
+        run(L, "local co = coroutine.create(function() return pcall_yield() end) "
+               "local ok, value = coroutine.resume(co) "
+               "assert(ok and value == 'done' and coroutine.status(co) == 'dead')");
+        if (nested_yield_report != wanted)
+            throw std::runtime_error(name + "nested pcall in a coroutine gave " +
+                                     nested_yield_report);
+        // Lua's pcall of the C function on the main thread.
+        lua_pushcfunction(L, yield_nothing);
+        lua_setglobal(L, "yield_nothing");
+        lua_pushstring(L, expected.c_str());
+        lua_setglobal(L, "expected");
+        run(L, "local ok, message = pcall(yield_nothing) "
+               "assert(not ok and message == expected, tostring(message))");
+        check(lua_gettop(L) == 0, "the yield-under-pcall test leaked values");
+    } catch (...) {
+        lua_close(L);
+        throw;
+    }
+    lua_close(L);
+}
+
 void lua_created_thread_shared_objects(lua_State *L)
 {
     lua_newtable(L);
@@ -1032,6 +1111,8 @@ int main(int argc, char **argv)
         lua_coroutine_resume(L);
         lua_created_thread_c_resume(L);
         c_coroutine_yield(L);
+        c_yield_under_pcall(51, "attempt to yield across metamethod/C-call boundary");
+        c_yield_under_pcall(21, "attempt to yield across C-call boundary");
         lua_created_thread_shared_objects(L);
         suspended_coroutine_gc_roots(L);
         closure_gc_roots(L);

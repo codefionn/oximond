@@ -577,7 +577,7 @@ impl Vm {
     /// target for the active compatibility profile.
     pub fn validate_host_yield(&self) -> VmResult<()> {
         let Some(thread) = self.current_coroutine else {
-            return Err(RuntimeError::message("attempt to yield from outside a coroutine").into());
+            return Err(self.main_thread_host_yield_error().into());
         };
         let Some((callback_thread, allowed)) = self.host_yield_boundaries.last() else {
             return Err(self.yield_boundary_error().into());
@@ -699,6 +699,23 @@ impl Vm {
             self.current_coroutine != Some(thread) || !self.yield_blocked(frames)
         });
         Ok(vec![Value::Boolean(yieldable)])
+    }
+
+    /// The error for a host function's yield on the main thread. Lua 5.2 and
+    /// later say the thread is no coroutine. Lua 5.1 and `LuaJIT` know only
+    /// the C-call boundary there, and `lua_yield` raises it from C, so the
+    /// message carries no position (checked against Lua 5.1.5 and `LuaJIT`
+    /// 2.1 with a C function that yields under `lua_pcall`).
+    fn main_thread_host_yield_error(&self) -> RuntimeError {
+        match self.compatibility {
+            CompatibilityProfile::Lua51 => RuntimeError::Raised(Value::from(
+                "attempt to yield across metamethod/C-call boundary",
+            )),
+            CompatibilityProfile::LuaJit21 => {
+                RuntimeError::Raised(Value::from("attempt to yield across C-call boundary"))
+            }
+            _ => RuntimeError::message("attempt to yield from outside a coroutine"),
+        }
     }
 
     /// The error for a yield across a boundary the profile cannot resume.
