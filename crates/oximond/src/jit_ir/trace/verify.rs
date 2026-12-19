@@ -337,8 +337,9 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
             let mut hash_or_del = false;
             let mut writes_meta = false;
             let mut resumes = false;
-            for instruction in ir.preheader.iter().chain(&ir.body) {
-                if instruction.op.committed_effect().is_some() {
+            for (index, instruction) in ir.preheader.iter().chain(&ir.body).enumerate() {
+                // As `TraceIr::effect_count`: the body's effects only.
+                if index >= ir.preheader.len() && instruction.op.committed_effect().is_some() {
                     effects += 1;
                 }
                 match &instruction.op {
@@ -913,15 +914,11 @@ pub fn verify_grown_tree(ir: &TraceIr, added: usize) -> Result<(), TraceVerifyEr
     verify_external(ir, root)?;
     verify_cell_aliases(ir, root)?;
     // The recorder verified the side it adds when it finished the side, so
-    // release builds check only the new side's fit (earlier sides already
-    // passed and growth only appends to prefix banks). Debug builds check
-    // every side and the new side's IR.
-    if cfg!(debug_assertions) {
-        for index in 0..ir.sides.len() {
-            verify_side_fit(ir, index, index == added)?;
-        }
-    } else {
-        verify_side_fit(ir, added, false)?;
+    // release builds check its IR only in debug builds. Every side's fit is
+    // checked again: growing the tree's pinned closures for the new side can
+    // leave an earlier side's prefix behind.
+    for index in 0..ir.sides.len() {
+        verify_side_fit(ir, index, cfg!(debug_assertions) && index == added)?;
     }
     // These read the sides too, so a new side can change their answer.
     if (ir.moves_hash_storage_outside_vm_calls() || ir.deletes_keys())

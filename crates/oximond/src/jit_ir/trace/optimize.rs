@@ -735,7 +735,6 @@ fn optimize_pipeline(
         });
         icount("finish", || draft.finish())
     };
-    #[cfg(debug_assertions)]
     if icount("verify", || current.verify_optimized()).is_err() {
         return (ir.clone(), OptimizeStats::default());
     }

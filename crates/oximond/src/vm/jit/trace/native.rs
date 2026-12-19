@@ -4767,9 +4767,11 @@ mod poly_path_tests {
 ///
 /// Most exits of a trace never fire, so building a plan for every guard at
 /// install time spends substantial work and heap allocations on cold paths.
-/// Function traces, coroutine-resuming traces, and exits that carry virtual
-/// tables are populated eagerly; all other exits are planned once on first
-/// demand and cached in their slot.
+/// Function traces, coroutine-resuming traces, and every exit that builds a
+/// virtual table or a substring or unwinds are planned at install, where a
+/// plan that cannot be built turns the trace down. Any other exit is checked
+/// at install ([`ExitRestores::check_late`]) and planned once on first
+/// demand.
 #[derive(Debug)]
 pub(crate) struct ExitRestores {
     slots: Vec<std::cell::OnceCell<Box<ExitRestore>>>,
@@ -4845,21 +4847,268 @@ impl ExitRestores {
             return Some(());
         }
         let mut scratch = RestoreScratch::default();
+        // The snapshot of the exit checked last, and its member: the runs
+        // the next exit of that member shares with it were checked there.
+        let mut checked: Option<(usize, &Snapshot)> = None;
         for (exit, descriptor) in compiled.exits().iter().enumerate().skip(first_exit) {
+            if self.slots[exit].get().is_some() {
+                continue;
+            }
             let lowered = compiled.lowered_member(descriptor.member);
             let snapshot = &lowered.snapshots[descriptor.snapshot.index()];
-            if !snapshot.virtuals.is_empty() && self.slots[exit].get().is_none() {
-                let plan = self.build_one(
-                    compiled,
-                    descriptor,
-                    register_count,
-                    externals,
-                    &mut scratch,
-                )?;
-                let _ = self.slots[exit].set(Box::new(plan));
+            if Self::plans_late(snapshot, descriptor) {
+                // Planned on first use. What could refuse the plan is looked
+                // for now, while the trace can still be turned down: once
+                // native code has left through the exit nothing else can
+                // restore the frame.
+                let shared = checked
+                    .filter(|(member, _)| *member == descriptor.member)
+                    .map(|(_, snapshot)| snapshot);
+                let plans =
+                    self.check_late(compiled, descriptor, register_count, externals, shared);
+                debug_assert_eq!(
+                    plans.is_some(),
+                    self.build_one(compiled, descriptor, register_count, externals, &mut scratch)
+                        .is_some(),
+                    "the check of exit {exit} and its restore plan disagree"
+                );
+                plans?;
+                checked = Some((descriptor.member, snapshot));
+                continue;
+            }
+            let mut plan =
+                self.build_one(compiled, descriptor, register_count, externals, &mut scratch)?;
+            if descriptor.class == TraceExitClass::Unwind {
+                plan_one_unwind(compiled, descriptor, &mut plan, chunk)?;
+            }
+            let _ = self.slots[exit].set(Box::new(plan));
+        }
+        Some(())
+    }
+
+    /// Whether the exit is planned on first use, after [`Self::check_late`]
+    /// passed it at install: one that builds no virtual table or substring
+    /// and does not unwind.
+    fn plans_late(snapshot: &Snapshot, descriptor: &ExitDescriptor) -> bool {
+        snapshot.virtuals.is_empty()
+            && snapshot.slices.is_empty()
+            && descriptor.class != TraceExitClass::Unwind
+    }
+
+    /// Whether [`ExitRestore::new_skipping`] plans the exit `descriptor`,
+    /// which [`Self::plans_late`] holds for: every reason it has to refuse
+    /// one, without building the plan. `shared` is the snapshot of an exit of
+    /// the same member that passed. What refuses an entry depends on the
+    /// entry, its frame and register and the member alone (a value the
+    /// snapshot names outside a register the frame keeps always has a typed
+    /// slot, see `describe` in `jit/trace/compile.rs`), so a run the two
+    /// snapshots share is not read again. Change it together with
+    /// `new_skipping`; debug builds hold the two against each other for every
+    /// such exit.
+    fn check_late(
+        &self,
+        compiled: &CompiledTrace,
+        descriptor: &ExitDescriptor,
+        register_count: usize,
+        externals: &[ExternalSlot],
+        shared: Option<&Snapshot>,
+    ) -> Option<()> {
+        let lowered = compiled.lowered_member(descriptor.member);
+        let snapshot = &lowered.snapshots[descriptor.snapshot.index()];
+        let own = self
+            .own
+            .get(descriptor.member)?
+            .get_or_init(|| OwnInputs::of(lowered));
+        let skip_unchanged = Self::skips_unchanged(compiled, descriptor);
+        let externals = Self::externals_of(lowered, descriptor, externals);
+        let (root, inner) = snapshot.frames.split_first()?;
+        if !lowered.frames.get(root.frame.index())?.is_root()
+            || root.registers.len() != register_count + externals.len()
+            || register_count > usize::from(u16::MAX) + 1
+        {
+            return None;
+        }
+        // The slot of a value the exit spills.
+        let slot_of = |value: &crate::jit_ir::trace::ValueId| {
+            descriptor
+                .slots
+                .binary_search_by_key(value, |slot| slot.value)
+                .ok()
+                .map(|index| &descriptor.slots[index])
+        };
+        let own_input = |register: usize, entry: &RegisterEntry| {
+            matches!(entry, RegisterEntry::Value(value) if own.holds(register, *value))
+        };
+        // `action` of `new_skipping` gives one: there is no recipe a
+        // `Virtual` or a `Slice` could name.
+        let acts = |entry: &RegisterEntry| match entry {
+            RegisterEntry::Virtual(_) | RegisterEntry::Slice(_) => false,
+            RegisterEntry::Unchanged | RegisterEntry::Root(_) => true,
+            RegisterEntry::Const(scalar) => !scalar.ty().is_opaque(),
+            RegisterEntry::Value(value) => {
+                slot_of(value).is_some_and(|slot| slot.ty != TraceType::Any)
+            }
+        };
+        let before = |position: usize, frame: FrameId| {
+            shared
+                .and_then(|shared| shared.frames.get(position))
+                .filter(|shared| shared.frame == frame)
+                .map(|shared| &shared.registers)
+        };
+        let len = root.registers.len();
+        for (first, run) in root.registers.changed_from(before(0, root.frame)) {
+            for (offset, entry) in run.iter().enumerate() {
+                let position = first + offset;
+                if position >= len {
+                    break;
+                }
+                if matches!(entry, RegisterEntry::Unchanged) {
+                    continue;
+                }
+                let passes = if position < register_count {
+                    match entry {
+                        // Written from its slot, or left to the frame, which
+                        // keeps the member's own input when it has no slot.
+                        RegisterEntry::Value(value) => match slot_of(value) {
+                            Some(slot) => {
+                                slot.ty != TraceType::Any
+                                    || (skip_unchanged && own_input(position, entry))
+                            }
+                            None => own_input(position, entry),
+                        },
+                        entry => acts(entry),
+                    }
+                } else {
+                    match &externals[position - register_count] {
+                        ExternalSlot::CallerRegister(_)
+                        | ExternalSlot::Upvalue(_)
+                        | ExternalSlot::ClosureUpvalue { .. } => {
+                            !matches!(entry, RegisterEntry::Virtual(_) | RegisterEntry::Slice(_))
+                                && ((skip_unchanged && own_input(position, entry)) || acts(entry))
+                        }
+                        ExternalSlot::TailCalls => acts(entry),
+                        // Never written: only `Unchanged` is legal.
+                        ExternalSlot::Global(_)
+                        | ExternalSlot::ClosureGlobal { .. }
+                        | ExternalSlot::CallerGlobal(_)
+                        | ExternalSlot::UpvalueField { .. }
+                        | ExternalSlot::ClosureUpvalueField { .. }
+                        | ExternalSlot::RootClosure
+                        | ExternalSlot::VarargCount
+                        | ExternalSlot::Vararg(_)
+                        | ExternalSlot::Environment => false,
+                    }
+                };
+                if !passes {
+                    return None;
+                }
+            }
+        }
+        // A register that holds a number of run-time subtype restores from
+        // the number and its tag, whatever the rule above made of it. The
+        // tags are the snapshot's own, so they are read for every exit.
+        for (index, number) in snapshot.numbers.iter().enumerate() {
+            let register = number.register as usize;
+            if register >= register_count
+                || snapshot.numbers[..index]
+                    .iter()
+                    .any(|earlier| earlier.register == number.register)
+            {
+                continue;
+            }
+            let spilled = |value| slot_of(value).is_some();
+            let passes = match (root.registers.get(register)?, &number.is_integer) {
+                (RegisterEntry::Value(value), RegisterEntry::Value(tag)) => {
+                    spilled(value) && spilled(tag)
+                }
+                (RegisterEntry::Value(value), RegisterEntry::Const(TraceScalar::Boolean(_))) => {
+                    spilled(value)
+                }
+                (RegisterEntry::Const(TraceScalar::Float(_)), RegisterEntry::Value(tag)) => {
+                    spilled(tag)
+                }
+                (
+                    RegisterEntry::Const(TraceScalar::Float(_)),
+                    RegisterEntry::Const(TraceScalar::Boolean(_)),
+                ) => true,
+                _ => false,
+            };
+            if !passes {
+                return None;
+            }
+        }
+        // The count of tail calls is read whatever its entry, and has to
+        // agree with the root's tail.
+        let tail_count = externals
+            .iter()
+            .position(|slot| matches!(slot, ExternalSlot::TailCalls))
+            .and_then(|position| root.registers.get(register_count + position));
+        match (RootTail::of(lowered, root.frame), tail_count) {
+            (Some(tail), Some(RegisterEntry::Unchanged)) if tail.closure.is_some() => return None,
+            (Some(_), Some(_)) | (None, None) => {}
+            (None, Some(_)) if lowered.function.is_some() => {}
+            _ => return None,
+        }
+        // The frames of the calls the exit rebuilds.
+        for (position, frame) in inner.iter().enumerate() {
+            let info = lowered.frames.get(frame.frame.index())?;
+            let call = info.inlined?;
+            if frame.registers.len() != usize::from(info.register_count) {
+                return None;
+            }
+            // Only the frame that called the root frame is the
+            // interpreter's own, with registers to keep.
+            let caller = matches!(call.entry, FrameEntry::Caller { .. });
+            let shared = before(position + 1, frame.frame);
+            for (first, run) in frame.registers.changed_from(shared) {
+                // A run is padded past the frame's last register.
+                let held = run.len().min(frame.registers.len() - first);
+                if run[..held].iter().any(|entry| match entry {
+                    RegisterEntry::Unchanged => !caller,
+                    entry => !acts(entry),
+                }) {
+                    return None;
+                }
+            }
+            // The last register of a frame that runs the closure of this
+            // run is that closure.
+            if call.dynamic
+                && !matches!(
+                    frame.registers.last(),
+                    Some(RegisterEntry::Value(value))
+                        if slot_of(value).is_some_and(|slot| slot.ty == TraceType::Closure)
+                )
+            {
+                return None;
             }
         }
         Some(())
+    }
+
+    /// Whether an exit of `descriptor`'s member leaves alone a register the
+    /// snapshot keeps as the member's own entry input.
+    fn skips_unchanged(compiled: &CompiledTrace, descriptor: &ExitDescriptor) -> bool {
+        let root = compiled.lowered_member(0);
+        descriptor.member == 0
+            && root.function.is_none()
+            && root.loop_tail.is_none()
+            && root.boxed_control.is_none()
+            && !root.boxed_value
+            && !compiled.resumes()
+    }
+
+    /// The window an exit of `descriptor`'s member restores: a side's own
+    /// when it names cells and globals past the tree's.
+    fn externals_of<'e>(
+        lowered: &'e TraceIr,
+        descriptor: &ExitDescriptor,
+        externals: &'e [ExternalSlot],
+    ) -> &'e [ExternalSlot] {
+        if descriptor.member > 0 && lowered.external.len() > externals.len() {
+            &lowered.external[..]
+        } else {
+            externals
+        }
     }
 
     fn populate_all(
@@ -4989,18 +5238,8 @@ impl ExitRestores {
             .own
             .get(descriptor.member)?
             .get_or_init(|| OwnInputs::of(lowered));
-        let root = compiled.lowered_member(0);
-        let skip_unchanged = descriptor.member == 0
-            && root.function.is_none()
-            && root.loop_tail.is_none()
-            && root.boxed_control.is_none()
-            && !root.boxed_value
-            && !compiled.resumes();
-        let externals = if descriptor.member > 0 && lowered.external.len() > externals.len() {
-            &lowered.external[..]
-        } else {
-            externals
-        };
+        let skip_unchanged = Self::skips_unchanged(compiled, descriptor);
+        let externals = Self::externals_of(lowered, descriptor, externals);
         ExitRestore::new_skipping(
             lowered,
             &lowered.snapshots[descriptor.snapshot.index()],
