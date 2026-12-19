@@ -1946,6 +1946,9 @@ enum Poke {
     Metatable,
     /// Writes a table the trace never reads, on every call.
     Unrelated,
+    /// Calls the Lua function `rewrite`, whose bytecode stores into the
+    /// trace's tables. Those stores bump no version.
+    CallLua,
     /// Writes the config table a multiple of the version byte's range in one
     /// call, and again split over two calls in a row.
     WrapInC,
@@ -2037,6 +2040,11 @@ unsafe extern "C" fn poke(l: *mut lua_State) -> c_int {
                 }
                 _ => {}
             },
+            Poke::CallLua if phase == 0 => {
+                oxi_getglobal(l, c"rewrite".as_ptr());
+                lua_pushnumber(l, calls as f64);
+                assert_eq!(oxi_call(l, 1, 0), 0);
+            }
             Poke::Unrelated => {
                 push_world(l, c"other");
                 set_number(l, -2, c"last", sum);
@@ -2101,6 +2109,16 @@ unsafe fn poked_loop(execution: c_int, driver: &CStr, mode: Poke, parameter: u64
              for k = 1, 64 do arr[k] = k * 0.125 end \
              world = { cfg = cfg, recs = recs, arr = arr, log = log, other = { last = 0 }, \
                        meta = { __index = { weight = 3.0, b = 5.0 } } } \
+             function rewrite(c) \
+               cfg.scale = 0.5 + c % 7 * 0.25 \
+               cfg.added = c \
+               arr[c % 64 + 1] = c * 0.5 \
+               arr[#arr + 1] = c \
+               local k = c % 16 + 1 \
+               local old = recs[k] \
+               recs[k] = { x = old.x, y = old.y, z = old.z, w = old.w, a = c * 0.001, b = old.b } \
+               if c % 3 == 0 then setmetatable(recs[k], world.meta).b = nil end \
+             end \
              function drive(n) \
                local f = poke \
                local acc, cnt = 0.0, 0 \
@@ -2198,6 +2216,15 @@ fn a_trace_sees_tables_a_c_function_it_calls_rehashes() {
 #[test]
 fn a_trace_sees_metatables_a_c_function_it_calls_changes() {
     poked_matches_the_interpreter(c"drive", Poke::Metatable, 0);
+}
+
+/// The C function calls back into Lua, and the Lua function stores into the
+/// trace's tables with bytecode: field sites and array stores, which bump no
+/// version and count no write. The entry of the interpreter's loop counts
+/// instead, and the trace then refreshes everything it holds.
+#[test]
+fn a_trace_sees_stores_of_lua_code_a_c_function_it_calls_runs() {
+    poked_matches_the_interpreter(c"drive", Poke::CallLua, 0);
 }
 
 #[test]

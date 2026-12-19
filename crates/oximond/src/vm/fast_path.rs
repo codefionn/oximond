@@ -6324,6 +6324,15 @@ impl Vm {
         // The trace is in the middle of its run: native execution stays off
         // for whatever the callback runs, and a flush waits for the run.
         let held = self.runtime.suspend_jit();
+        debug_assert!(
+            !self.runtime.jit_enabled(),
+            "native execution stays off for a trace's host call"
+        );
+        #[cfg(debug_assertions)]
+        let outer_runs = self
+            .runtime
+            .trace_host_call_runs
+            .replace(self.runtime.lua_runs());
         self.active_native_runs += 1;
         let result = match direct {
             Some(entry) => self
@@ -6334,6 +6343,17 @@ impl Vm {
                 .map(Some),
         };
         self.active_native_runs -= 1;
+        // Nothing the callback ran may have ended the suspension: the
+        // trace's stores bump no version, so a second trace that ran here
+        // would have written tables this one takes as unchanged.
+        debug_assert!(
+            self.runtime.jit_suspended && !self.runtime.jit_enabled(),
+            "a trace's host call ended with native execution on"
+        );
+        #[cfg(debug_assertions)]
+        {
+            self.runtime.trace_host_call_runs = outer_runs;
+        }
         self.runtime.restore_jit(held);
         arguments.clear();
         self.vmcall_arguments = arguments;

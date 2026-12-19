@@ -1415,6 +1415,76 @@ fn fast_array_store_replaces_owned_slots_and_leaves_other_tables_alone() {
     );
 }
 
+/// The stores the interpreter's loops make bump no version and count no
+/// write: a trace that reads the versions after a host call relies on every
+/// one of them running in a loop whose entry counted (`Runtime::lua_runs`).
+/// A debug build counts each of them, the overwrite of a scalar in place
+/// too, for the trace's check after the call.
+#[test]
+#[cfg(debug_assertions)]
+fn the_loops_stores_count_only_in_the_debug_counter() {
+    use crate::runtime::DenseScalarStore;
+    let mut runtime = Runtime::new();
+    let table = runtime.create_table().unwrap();
+    let text = Value::from("x");
+    let writes = runtime.table_writes();
+    let version = runtime.table_version(table);
+    let stores = runtime.loop_stores();
+    assert!(matches!(
+        runtime.table_store_dense_scalar(table, &Value::Integer(1), &Value::Number(1.0)),
+        DenseScalarStore::Stored
+    ));
+    assert_eq!(runtime.loop_stores(), stores + 1);
+    assert!(matches!(
+        runtime.table_store_dense_scalar(table, &Value::Integer(1), &Value::Number(2.0)),
+        DenseScalarStore::InPlace
+    ));
+    assert_eq!(runtime.loop_stores(), stores + 2);
+    assert!(runtime.table_set_dense_reference(table, &Value::Integer(2), &text));
+    assert_eq!(runtime.loop_stores(), stores + 3);
+    // A declined store changed nothing and counts nothing.
+    assert!(matches!(
+        runtime.table_store_dense_scalar(table, &Value::Integer(9), &Value::Number(1.0)),
+        DenseScalarStore::Declined
+    ));
+    assert_eq!(runtime.loop_stores(), stores + 3);
+    assert_eq!(runtime.table_writes(), writes);
+    assert_eq!(runtime.table_version(table), version);
+}
+
+/// Inside a trace's host call such a store is sound only after a loop was
+/// entered, which makes the trace refresh everything. These functions are
+/// public, so a host callback can reach one without a loop: a debug build
+/// stops there.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "inside a trace's host call that entered no loop")]
+fn a_loop_store_inside_a_trace_host_call_that_entered_no_loop_is_caught() {
+    let mut runtime = Runtime::new();
+    let table = runtime.create_table().unwrap();
+    runtime.trace_host_call_runs = Some(runtime.lua_runs());
+    runtime.table_set_dense_reference(table, &Value::Integer(1), &Value::from("x"));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_loop_store_inside_a_trace_host_call_passes_once_a_loop_was_entered() {
+    use crate::runtime::DenseScalarStore;
+    let mut runtime = Runtime::new();
+    let table = runtime.create_table().unwrap();
+    runtime.trace_host_call_runs = Some(runtime.lua_runs());
+    runtime.note_lua_run();
+    assert!(runtime.table_set_dense_reference(table, &Value::Integer(1), &Value::from("x")));
+    assert!(matches!(
+        runtime.table_store_dense_scalar(table, &Value::Integer(2), &Value::Number(1.0)),
+        DenseScalarStore::Stored
+    ));
+    assert!(matches!(
+        runtime.table_store_dense_scalar(table, &Value::Integer(2), &Value::Number(2.0)),
+        DenseScalarStore::InPlace
+    ));
+}
+
 #[test]
 fn dense_reference_stores_write_array_slots_and_decline_other_stores() {
     let mut runtime = Runtime::new();

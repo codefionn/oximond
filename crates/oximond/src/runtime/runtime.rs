@@ -166,6 +166,12 @@ pub struct Runtime {
     /// checks against `lua_runs`.
     #[cfg(debug_assertions)]
     pub(crate) loop_stores: u64,
+    /// `lua_runs` as it stood when the host call a native trace is making
+    /// began, in a debug build. A loop's uncounted store while `lua_runs`
+    /// still stands there ran in no loop that counted its entry, and the
+    /// trace would keep its rows over it (`Vm::host_call_for_trace`).
+    #[cfg(debug_assertions)]
+    pub(crate) trace_host_call_runs: Option<u64>,
     pub(crate) upvalue_identities: BTreeMap<CellHandle, UserdataHandle>,
     pub(crate) files: Arena<RuntimeFile>,
     pub(crate) userdatas: Arena<Userdata>,
@@ -417,6 +423,8 @@ impl Default for Runtime {
             lua_runs: 0,
             #[cfg(debug_assertions)]
             loop_stores: 0,
+            #[cfg(debug_assertions)]
+            trace_host_call_runs: None,
             upvalue_identities: BTreeMap::new(),
             files: Arena::default(),
             userdatas: Arena::default(),

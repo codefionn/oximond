@@ -359,6 +359,14 @@ impl Vm {
         index: u32,
         fuel: i64,
     ) -> VmResult<Option<bool>> {
+        // A trace's host call and the coroutine a trace resumes hold native
+        // execution off (`Runtime::suspend_jit`): the running trace takes
+        // the tables no counted write touched as unchanged, and a trace's
+        // own stores are not counted.
+        debug_assert!(
+            !self.runtime.jit_suspended,
+            "a native trace entered while another one holds the engine"
+        );
         // A count hook's live count goes into the run and comes back out
         // with the instructions the run counted subtracted.
         let budget = self.live_count_budget();

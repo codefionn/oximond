@@ -49,11 +49,17 @@ pub struct FoundTable<'a>(&'a crate::runtime::table_storage::Table);
 /// instruction around them. Every entry of a loop counts in
 /// `Runtime::lua_runs` instead, and what reads the versions (a trace after
 /// a host call) trusts them only when no loop ran. A debug build counts the
-/// stores, for that reader to assert it.
+/// stores, for that reader to assert it, and stops at a store made inside a
+/// trace's host call before any loop was entered: the functions that make
+/// these stores are public, and a host callback could call one directly.
 macro_rules! loop_store {
     ($runtime:expr) => {
         #[cfg(debug_assertions)]
         {
+            debug_assert!(
+                $runtime.trace_host_call_runs != Some($runtime.lua_runs),
+                "a loop's table store inside a trace's host call that entered no loop"
+            );
             $runtime.loop_stores = $runtime.loop_stores.wrapping_add(1);
         }
     };
@@ -2380,6 +2386,7 @@ impl Runtime {
                 .cast::<std::mem::MaybeUninit<u64>>()
                 .write(payload);
         }
+        loop_store!(self);
         DenseScalarStore::InPlace
     }
 
