@@ -470,6 +470,49 @@ static void coroutines(lua_State *L)
     require(yielded == 3, "each native continuation ran once");
 }
 
+static int yield_nothing(lua_State *L)
+{
+    return lua_yield(L, 0);
+}
+
+static std::string nested_yield_report;
+
+static int pcall_yield_from_c(lua_State *L)
+{
+    lua_pushcfunction(L, yield_nothing);
+    const int status = lua_pcall(L, 0, 0, 0);
+    nested_yield_report = std::to_string(status) + ":";
+    if (status != LUA_OK)
+        nested_yield_report += lua_tostring(L, -1);
+    lua_settop(L, 0);
+    lua_pushliteral(L, "done");
+    return 1;
+}
+
+// lua_yield from a C function under lua_pcall fails with the stock message
+// and no position (checked against Lua 5.4.8 and 5.5): the main thread is no
+// coroutine, and inside one the pcall is a C-call boundary.
+static void yield_under_pcall(lua_State *L)
+{
+    const int top = lua_gettop(L);
+    lua_pushcfunction(L, yield_nothing);
+    require(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN, "yield under a host pcall is a runtime error");
+    require(std::strcmp(lua_tostring(L, -1), "attempt to yield from outside a coroutine") == 0,
+            "yield under a host pcall names the missing coroutine");
+    lua_pop(L, 1);
+    lua_pushcfunction(L, pcall_yield_from_c);
+    lua_setglobal(L, "pcall_yield");
+    run(L, "assert(pcall_yield() == 'done')");
+    require(nested_yield_report == "2:attempt to yield from outside a coroutine",
+            "yield under a nested pcall on the main thread");
+    run(L, "local co = coroutine.create(function() return pcall_yield() end) "
+           "local ok, value = coroutine.resume(co) "
+           "assert(ok and value == 'done' and coroutine.status(co) == 'dead')");
+    require(nested_yield_report == "2:attempt to yield across a C-call boundary",
+            "yield under a nested pcall in a coroutine");
+    lua_settop(L, top);
+}
+
 static void debugging(lua_State *L)
 {
     lua_pushcfunction(L, bump_upvalue);
@@ -757,6 +800,7 @@ int main(int argc, char **argv)
     tables_and_userdata(L);
     loading(L);
     coroutines(L);
+    yield_under_pcall(L);
     debugging(L);
     error_handler_hooks(L);
     standard_output();
