@@ -844,7 +844,9 @@ const MIR_TREE_COST_PER_OP: u64 = 14_000;
 /// Fixed Cranelift compile overhead for a side compiled apart (pipeline setup,
 /// regalloc, ISLE lowering), in instructions. An 18-op optimized side of
 /// `algorithm/nbody` measured 2.41M instructions in Cranelift, vs ~1.1M to
-/// recompile the entire 5-member tree with MIR.
+/// recompile the entire 5-member tree with MIR. Applied only to non-rare sides
+/// so rare guards (like `opt/cold_recovery`) stay apart and preserve cold
+/// recovery in the hot loop.
 const APART_FIXED_COST: u64 = 1_500_000;
 /// Marginal cost per trace-IR op of a side compiled apart by Cranelift.
 const APART_COST_PER_OP: u64 = 40_000;
@@ -853,6 +855,12 @@ const APART_COST_PER_OP: u64 = 40_000;
 /// waiting among them, for less than those `waiting` operations cost
 /// compiled apart.
 const fn joining_costs_less(tree: u64, waiting: u64) -> bool {
+    tree * MIR_TREE_COST_PER_OP <= waiting * APART_COST_PER_OP
+}
+
+/// [`joining_costs_less`] for a non-rare side, accounting for Cranelift's
+/// fixed per-compile floor [`APART_FIXED_COST`].
+const fn joining_hot_costs_less(tree: u64, waiting: u64) -> bool {
     waiting > 0 && tree * MIR_TREE_COST_PER_OP <= APART_FIXED_COST + waiting * APART_COST_PER_OP
 }
 
@@ -3157,7 +3165,7 @@ impl InstalledTrace {
     /// that is large beside the sides waiting keeps compiling them apart:
     /// each compile of it would cost more than they do. Only a tree MIR
     /// compiled is asked: one it refused goes to Cranelift whole.
-    fn joins_for_less(&self) -> bool {
+    fn joins_for_less(&self, rare: bool) -> bool {
         if !self.compiled.made_by_mir() {
             return false;
         }
@@ -3171,7 +3179,11 @@ impl InstalledTrace {
             .sum();
         let tree =
             ops(&self.ir) + self.ir.sides.iter().map(|side| ops(&side.ir)).sum::<u64>() + waiting;
-        joining_costs_less(tree, waiting)
+        if rare {
+            joining_costs_less(tree, waiting)
+        } else {
+            joining_hot_costs_less(tree, waiting)
+        }
     }
 
     /// Whether the first queued side may be compiled apart from the tree
@@ -3359,9 +3371,6 @@ impl InstalledTrace {
         if self.side.no_detach.contains(key) {
             return Err("it did not compile apart before");
         }
-        if join && self.joins_for_less() {
-            return Err("the tree compiles again with it for less than it costs apart");
-        }
         // A side that rejoins a loop side's loop jumps into that loop's code,
         // which only the tree's own compile holds.
         if matches!(
@@ -3435,6 +3444,16 @@ impl InstalledTrace {
             .iter()
             .position(|held| *held == Some(guard))
             .ok_or("no exit continues its guard")?;
+        // The failures of the guard since the counts started, against the
+        // iterations of the same time. Rare guards keep compiling apart so
+        // they do not pull cold values into the hot loop (e.g. cold_recovery).
+        let hits = u64::from(self.exit_hits[exit]);
+        let iterations = self.iterations.saturating_sub(self.hits_since);
+        let seen = iterations >= RARITY_EVIDENCE_ITERATIONS;
+        let rare = seen && hits * LINKED_RARITY <= iterations;
+        if join && self.joins_for_less(rare) {
+            return Err("the tree compiles again with it for less than it costs apart");
+        }
         if !self.compiled.can_attach_at(exit) {
             return Err("its exit takes no side");
         }
@@ -3518,18 +3537,10 @@ impl InstalledTrace {
                 Err("it changes the root")
             };
         }
-        // The failures of the guard since the counts started, against the
-        // iterations of the same time.
-        let hits = u64::from(self.exit_hits[exit]);
-        let iterations = self.iterations.saturating_sub(self.hits_since);
-        // A tree that ran too few iterations since the counts started says
-        // nothing about how often a guard fails.
-        let seen = iterations >= RARITY_EVIDENCE_ITERATIONS;
         // A side that returns into the caller saves the entry and the exit
         // of every call of the function, which costs thousands of
         // instructions where its call costs [`CHILD_CALL_COST`], so its guard
         // need not be rare.
-        let rare = seen && hits * LINKED_RARITY <= iterations;
         let mut linked_planned: Option<Vec<crate::jit_ir::trace::TreeMember>> = None;
         let linked: Result<(), &'static str> = if !(returns || rare || seeded) {
             Err("its guard is not rare")
