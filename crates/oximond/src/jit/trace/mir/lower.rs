@@ -425,6 +425,17 @@ struct Saved {
     inits: Vec<Val>,
 }
 
+/// The largest tree (instructions of every member's preheader and body) that
+/// gets a keyless range plan. The fast loop of a keyless plan carries the
+/// induction's integer copy, its step and its end beside what the guarded
+/// loop holds, and a float induction the body reads stays as well. In a small
+/// body that folds the bound and fuel checks into one compare (for_sum
+/// -27%). In a larger one the extra live values spill in the loop and a side
+/// that rejoins converts the copy again, which costs more than the fold
+/// saves: with no limit control/branching ran 17% and control/loop_in_call
+/// 32% more instructions, and with 14 table/hash_write 3% more.
+const KEYLESS_MAX_TREE: usize = 12;
+
 /// Whether the preheader of `ir` calls into the VM or stores into a table.
 fn preheader_calls(ir: &TraceIr) -> bool {
     ir.preheader.iter().any(|instruction| {
@@ -1303,7 +1314,10 @@ impl<'a> Lowerer<'a, '_> {
                         sets: true,
                         tests_first: true,
                         open: true,
-                        keyless: !root.counted && !has_moves_words && !has_preheader_calls,
+                        keyless: !root.counted
+                            && !has_moves_words
+                            && !has_preheader_calls
+                            && tree_size <= KEYLESS_MAX_TREE,
                     },
                 )
             })
@@ -3205,7 +3219,13 @@ impl<'a> Lowerer<'a, '_> {
             && !self.counted
             && let Some(fast) = self.fast.as_ref()
         {
+            // Not where sides rejoin the loop: a rejoining side hands over its
+            // own fuel, which a header without a fuel parameter does not take
+            // (unaudited), and short loops entered through a side pay for the
+            // derivation at every exit: control/short_inner ran 4% and
+            // table/hash_read_small under lua54 11% more instructions.
             if let Some(fold) = fast.fold
+                && !self.rejoin
                 && !self.has_inner_side(Some(fold.guard))
             {
                 let (at, copy_start) = self.copy_of(fold.induction);
