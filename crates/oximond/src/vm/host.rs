@@ -949,21 +949,24 @@ impl Vm {
         (first, wanted): (usize, usize),
     ) -> Result<(), RuntimeError> {
         let index = frames.len() - 1;
-        let may_be_open = {
-            let top = &frames[index];
-            frames.open_top() as usize > top.base as usize + start
-        };
-        if may_be_open {
-            return self.call_host_direct_open(frames, function, entry, (start, count), (first, wanted));
+        let base = frames[index].base as usize;
+        if frames.open_top() as usize > base + start {
+            return self.call_host_direct_open(
+                frames,
+                function,
+                entry,
+                (start, count),
+                (first, wanted),
+            );
         }
         let suppress_hooks = self.frames_suppress_hooks(frames);
         let (direct, token) = entry;
-        let top = frames.at_mut(index);
-        debug_assert!(start + count <= top.registers.len());
-        debug_assert!(first + wanted <= top.registers.len());
-        let registers: *mut Value = top.registers.as_mut_ptr();
+        debug_assert!(start + count <= (frames[index].top as usize - base));
+        debug_assert!(first + wanted <= (frames[index].top as usize - base));
         // SAFETY: inside the window, checked by the caller; no open upvalue
         // names these slots, and the heap buffer stays put while parked.
+        #[allow(unsafe_code)]
+        let registers: *mut Value = unsafe { frames.values_mut_ptr().add(base) };
         #[allow(unsafe_code)]
         let arguments: *const Value = unsafe { registers.add(start) };
         #[allow(unsafe_code)]
@@ -1014,14 +1017,20 @@ impl Vm {
     /// Whether a frame of `frames` runs with hooks off, which a host
     /// callback it calls inherits. Only a failed hook marks one, so the walk
     /// is skipped until a hook has been installed.
-    #[inline]
+    #[inline(always)]
     fn frames_suppress_hooks(&self, frames: &CallStack) -> bool {
         (self.debug_hooks_installed || !self.debug_hooks.is_empty())
-            && frames.iter().any(|frame| {
-                frame
-                    .extras_ref()
-                    .is_some_and(|extras| extras.suppress_debug_hooks)
-            })
+            && Self::frames_suppress_hooks_slow(frames)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frames_suppress_hooks_slow(frames: &CallStack) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .extras_ref()
+                .is_some_and(|extras| extras.suppress_debug_hooks)
+        })
     }
 
     /// Parks the stack for a host callback's duration. The collector roots
@@ -1032,7 +1041,7 @@ impl Vm {
     /// does not touch it again before [`Self::run_parked_host`] has popped
     /// the snapshot. That function runs right after this one on every path
     /// and pops the snapshot even when the callback unwinds.
-    #[inline]
+    #[inline(always)]
     fn park_frames(&mut self, frames: &mut CallStack) {
         // SAFETY: see above; the snapshot does not outlive the call that
         // `frames` is suspended in.
@@ -1062,6 +1071,47 @@ impl Vm {
             (yieldable, suppress_hooks),
             0..0,
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_parked_host_error<T: Default>(&mut self, error: VmError) -> Result<T, RuntimeError> {
+        match error {
+            VmError::Yield(values) => match self.validate_host_yield() {
+                Ok(()) => {
+                    self.pending_host_yield = Some(values);
+                    Ok(T::default())
+                }
+                Err(error) => Err(host_runtime_error(error)),
+            },
+            error => Err(host_runtime_error(error)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_built_snapshot_locals(
+        snapshot: crate::vm::host_locals::HostSnapshot,
+        frames: &mut CallStack,
+        closing: Option<&mut FrameMut<'_>>,
+        stored: std::ops::Range<usize>,
+    ) {
+        if let Some(locals) = snapshot.built_local_frames() {
+            // The two parallel frame stacks are indexed by the same
+            // position, and `frames` bounds the loop; iterating either
+            // side would change which length bounds the synchronization.
+            #[allow(clippy::needless_range_loop)]
+            for index in 0..frames.len() {
+                if index + 1 == frames.len() {
+                    locals[index].apply_outside(&mut frames.at_mut(index), stored.clone());
+                } else {
+                    locals[index].apply(&mut frames.at_mut(index));
+                }
+            }
+            if let Some(frame) = closing {
+                locals[frames.len()].apply(frame);
+            }
+        }
     }
 
     /// [`Self::run_parked_host`] for a `callback` that stores its results in
@@ -1094,55 +1144,40 @@ impl Vm {
         }
         // A callback that panics unwinds through here: the snapshot names
         // the caller's stack by address, so it must not stay behind.
-        let result = {
+        let raw_result = {
             let parked = Parked(self);
             let result = callback(parked.0);
             // Returned: the snapshot is popped below, after its use.
             std::mem::forget(parked);
             result
         };
-        self.debug_hook_depth = previous_hook_depth;
-        let result = match result {
-            Err(VmError::Yield(values)) => match self.validate_host_yield() {
-                Ok(()) => {
-                    self.pending_host_yield = Some(values);
-                    Ok(T::default())
-                }
-                Err(error) => Err(error),
-            },
-            result => result,
+        if suppress_hooks {
+            self.debug_hook_depth = previous_hook_depth;
+        }
+        let succeeded = raw_result.is_ok();
+        let result = match raw_result {
+            Ok(value) => Ok(value),
+            Err(error) => self.finish_parked_host_error(error),
         };
         let snapshot = self.host_snapshots.pop().expect("host snapshot exists");
         // A debugger that edited a local of a parked frame edited the
         // snapshot: copy its writes back before any caller writes results
         // or unwinds, including callbacks that fail or yield. Skip drop glue
         // altogether when nothing materialized the snapshot (the common case).
-        if let Some(snapshot) = snapshot.into_built()
-            && let Some(locals) = snapshot.built_local_frames()
-        {
-            // A callback that failed or yielded stored nothing.
-            let stored = if result.is_ok() { stored } else { 0..0 };
-            // The two parallel frame stacks are indexed by the same
-            // position, and `frames` bounds the loop; iterating either
-            // side would change which length bounds the synchronization.
-            #[allow(clippy::needless_range_loop)]
-            for index in 0..frames.len() {
-                if index + 1 == frames.len() {
-                    locals[index].apply_outside(&mut frames.at_mut(index), stored.clone());
-                } else {
-                    locals[index].apply(&mut frames.at_mut(index));
-                }
-            }
-            if let Some(frame) = closing {
-                locals[frames.len()].apply(frame);
-            }
+        if let Some(snapshot) = snapshot.into_built() {
+            Self::apply_built_snapshot_locals(
+                snapshot,
+                frames,
+                closing,
+                if succeeded { stored } else { 0..0 },
+            );
         }
         self.host_yield_boundaries.pop();
         self.active_host_function = previous_host_function;
         if previous_host_function.is_some() {
             self.suspended_host_functions.pop();
         }
-        result.map_err(host_runtime_error)
+        result
     }
 
     /// Calls a protected error handler while keeping debug hooks disabled.

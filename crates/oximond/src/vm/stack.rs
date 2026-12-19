@@ -540,6 +540,12 @@ impl CallStack {
         &self.values[..self.live_top()]
     }
 
+    /// Mutable base pointer to the stack's value buffer.
+    #[inline(always)]
+    pub(crate) fn values_mut_ptr(&mut self) -> *mut Value {
+        self.values.as_mut_ptr()
+    }
+
     /// One past the highest open slot, zero when no captured variable lives
     /// in a register. Anything at or above this slot index needs no closing.
     #[inline(always)]

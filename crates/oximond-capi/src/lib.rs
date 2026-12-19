@@ -2229,6 +2229,174 @@ unsafe fn host_call_direct(
     out: *mut Value,
     wanted: usize,
 ) -> Result<(), VmError> {
+    unsafe {
+        let closure = token as *const CClosure;
+        let main = (*closure).state;
+        let vm_ptr = ptr::from_mut(vm_ref);
+        if (*main).vm != vm_ptr
+            || vm_ref.current_coroutine().is_some()
+            || (*main).call_depth >= 200
+            || !(*main).close_slots.is_empty()
+            || (*main).pending_continuation.is_some()
+        {
+            return host_call_direct_slow(vm_ref, token, args, count, out, wanted);
+        }
+        let function = (*closure).function;
+        let index = (*closure).index;
+        (*main).call_depth += 1;
+        let old_current = (*main).current.replace(index);
+        let old_base_off = (*main).stack.base_offset();
+        let old_len = (*main).stack.len();
+        (*main).stack.base = (*main).stack.top;
+        if (*main).stack.spare_capacity() < count + 20 {
+            (*main).stack.grow_by(count + 20);
+        }
+        let dst = (*main).stack.top;
+        let src = std::slice::from_raw_parts(args, count);
+        for (i, arg) in src.iter().enumerate() {
+            if matches!(arg, Value::String(_)) {
+                dst.add(i).write(arg.clone());
+            } else {
+                dst.add(i).write(ptr::read(arg));
+            }
+        }
+        (*main).stack.top = dst.add(count);
+        sync_roots(main);
+        let mut rcount = 0;
+        let status = oximond_invoke(main, function, &mut rcount);
+        if status != 0
+            || !(*main).close_slots.is_empty()
+            || (*main).pending_continuation.is_some()
+            || rcount < 0
+            || rcount as usize > (*main).stack.frame_len()
+        {
+            return host_call_direct_abnormal(
+                vm_ref,
+                main,
+                status,
+                rcount,
+                old_base_off,
+                old_len,
+                old_current,
+                out,
+                wanted,
+            );
+        }
+        let got = rcount as usize;
+        let first_ptr = (*main).stack.top.sub(got);
+        let take = got.min(wanted);
+        for i in 0..take {
+            let slot = out.add(i);
+            let value = ptr::read(first_ptr.add(i));
+            if matches!(*slot, Value::String(_)) {
+                ptr::drop_in_place(slot);
+            }
+            slot.write(value);
+        }
+        for i in take..got {
+            let extra = first_ptr.add(i);
+            if matches!(*extra, Value::String(_)) {
+                ptr::drop_in_place(extra);
+            }
+        }
+        for i in take..wanted {
+            let slot = out.add(i);
+            if matches!(*slot, Value::String(_)) {
+                ptr::drop_in_place(slot);
+            }
+            slot.write(Value::Nil);
+        }
+        // `first_ptr..top` was moved or dropped above; truncate any remaining
+        // slots in `old_len..first_ptr`.
+        (*main).stack.top = first_ptr;
+        (*main).stack.truncate_fast(old_len);
+        (*main).stack.base = (*main).stack.buf.add(old_base_off);
+        (*main).call_depth -= 1;
+        (*main).current = old_current;
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn host_call_direct_abnormal(
+    vm_ref: &mut Vm,
+    l: *mut lua_State,
+    mut status: c_int,
+    count: c_int,
+    old_base_off: usize,
+    old_len: usize,
+    old_current: Option<usize>,
+    out: *mut Value,
+    wanted: usize,
+) -> Result<(), VmError> {
+    unsafe {
+        if status != 1 && !(*l).close_slots.is_empty() {
+            let error = if status == 0 {
+                Value::Nil
+            } else {
+                top_value(l).cloned().unwrap_or(Value::Nil)
+            };
+            if let Err(failure) = close_slots(l, 0, error) {
+                status = error_status(l, failure);
+            }
+        }
+        let frame_len = (*l).stack.frame_len();
+        let result =
+            if (status == 0 || status == 1) && count >= 0 && count as usize <= frame_len {
+                let first_ptr = (*l).stack.top.sub(count as usize);
+                let results_slice = std::slice::from_raw_parts_mut(first_ptr, count as usize);
+                if status == 1 {
+                    let mut values = vm_ref.runtime_mut().result_vec();
+                    values.extend_from_slice(results_slice);
+                    match (*l).pending_continuation.take() {
+                        Some(continuation) => {
+                            Err(request_continuation(vm_ref, l, values, continuation))
+                        }
+                        None => Err(vm_ref.request_host_yield(values)),
+                    }
+                } else {
+                    let mut results = results_slice.iter_mut();
+                    for index in 0..wanted {
+                        let value = results
+                            .next()
+                            .map_or(Value::Nil, |value| std::mem::replace(value, Value::Nil));
+                        *out.add(index) = value;
+                    }
+                    Ok(())
+                }
+            } else {
+                let value = pop(l);
+                Err(if status == 4 {
+                    RuntimeError::memory_error()
+                } else {
+                    match value {
+                        Value::Nil => RuntimeError::RaisedNil,
+                        value => RuntimeError::Raised(value),
+                    }
+                }
+                .into())
+            };
+        (*l).stack.truncate_fast(old_len);
+        (*l).stack.base = (*l).stack.buf.add(old_base_off);
+        (*l).call_depth -= 1;
+        (*l).current = old_current;
+        (*l).close_slots.clear();
+        (*l).pending_continuation = None;
+        result
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn host_call_direct_slow(
+    vm_ref: &mut Vm,
+    token: u64,
+    args: *const Value,
+    count: usize,
+    out: *mut Value,
+    wanted: usize,
+) -> Result<(), VmError> {
     host_call_with(vm_ref, token, (args, count), |_, results| {
         let mut results = results.iter_mut();
         for index in 0..wanted {

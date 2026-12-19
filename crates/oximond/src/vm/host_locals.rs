@@ -22,6 +22,11 @@ use std::collections::BTreeSet;
 /// stack of its own, and the only writes it can make, through captured
 /// variables, go to slots the snapshots read through their cells), so a
 /// record built late is the one an entry would have built.
+struct HostSnapshotBuilt {
+    debug: OnceCell<Vec<SuspendedFrame>>,
+    locals: OnceCell<Vec<HostLocalFrame>>,
+}
+
 pub(crate) struct HostSnapshot {
     /// The parked stack, when the callback has one to itself. A callback
     /// run for a frame that is closing keeps the stack with its caller,
@@ -34,9 +39,11 @@ pub(crate) struct HostSnapshot {
     /// exists (see `Vm::park_frames`), so nothing else reads or writes the
     /// stack through its own name meanwhile.
     parked: Option<std::ptr::NonNull<CallStack>>,
+    /// Cold debugger-built debug and local snapshots, boxed behind a single
+    /// pointer so parking/unparking a plain host call copies 32 bytes instead
+    /// of 72 and skips drop glue on a single null check.
+    built: OnceCell<Box<HostSnapshotBuilt>>,
     pub(crate) thread: Option<ThreadHandle>,
-    debug: OnceCell<Vec<SuspendedFrame>>,
-    locals: OnceCell<Vec<HostLocalFrame>>,
 }
 
 impl HostSnapshot {
@@ -47,16 +54,18 @@ impl HostSnapshot {
     /// `frames` must stay where it is, unused through any other name, until
     /// the snapshot is dropped.
     #[allow(unsafe_code)]
+    #[inline(always)]
     pub(crate) unsafe fn parked(frames: &mut CallStack, thread: Option<ThreadHandle>) -> Self {
         Self {
             parked: Some(std::ptr::NonNull::from(frames)),
+            built: OnceCell::new(),
             thread,
-            debug: OnceCell::new(),
-            locals: OnceCell::new(),
         }
     }
 
     /// A snapshot whose records were built at entry.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn built(
         debug: Vec<SuspendedFrame>,
         locals: Vec<HostLocalFrame>,
@@ -64,10 +73,22 @@ impl HostSnapshot {
     ) -> Self {
         Self {
             parked: None,
+            built: OnceCell::from(Box::new(HostSnapshotBuilt {
+                debug: OnceCell::from(debug),
+                locals: OnceCell::from(locals),
+            })),
             thread,
-            debug: OnceCell::from(debug),
-            locals: OnceCell::from(locals),
         }
+    }
+
+    #[cold]
+    fn ensure_built(&self) -> &HostSnapshotBuilt {
+        self.built.get_or_init(|| {
+            Box::new(HostSnapshotBuilt {
+                debug: OnceCell::new(),
+                locals: OnceCell::new(),
+            })
+        })
     }
 
     /// The parked stack, if the callback has one to itself.
@@ -81,7 +102,7 @@ impl HostSnapshot {
 
     /// The debug records of the parked frames, bottom first.
     pub(crate) fn debug_frames(&self) -> &[SuspendedFrame] {
-        self.debug.get_or_init(|| {
+        self.ensure_built().debug.get_or_init(|| {
             self.parked_stack()
                 .map(|frames| frames.iter().map(SuspendedFrame::capture).collect())
                 .unwrap_or_default()
@@ -90,7 +111,7 @@ impl HostSnapshot {
 
     /// The local snapshots of the parked frames, bottom first.
     pub(crate) fn local_frames(&self) -> &[HostLocalFrame] {
-        self.locals.get_or_init(|| {
+        self.ensure_built().locals.get_or_init(|| {
             self.parked_stack()
                 .map(|frames| {
                     (0..frames.len())
@@ -106,21 +127,27 @@ impl HostSnapshot {
 
     pub(crate) fn local_frames_mut(&mut self) -> &mut [HostLocalFrame] {
         self.local_frames();
-        self.locals
+        self.built
+            .get_mut()
+            .expect("snapshot was just built")
+            .locals
             .get_mut()
             .expect("local snapshots were just built")
     }
 
     /// The local snapshots, if anything built them.
     pub(crate) fn built_local_frames(&self) -> Option<&[HostLocalFrame]> {
-        self.locals.get().map(Vec::as_slice)
+        self.built
+            .get()
+            .and_then(|built| built.locals.get())
+            .map(Vec::as_slice)
     }
 
-    /// Consumes the snapshot without running `Vec` drop glue when neither
-    /// debug nor local snapshots were materialized (the common case).
+    /// Consumes the snapshot without running drop glue when neither debug nor
+    /// local snapshots were materialized (the common case).
     #[inline(always)]
     pub(crate) fn into_built(self) -> Option<Self> {
-        if self.debug.get().is_none() && self.locals.get().is_none() {
+        if self.built.get().is_none() {
             std::mem::forget(self);
             None
         } else {
