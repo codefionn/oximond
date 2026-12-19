@@ -325,7 +325,10 @@ fn class_of(ty: Ty) -> Class {
 }
 
 fn is_binary(op: Op) -> bool {
-    matches!(op, Op::FAdd | Op::FSub | Op::FMul | Op::FDiv)
+    matches!(
+        op,
+        Op::Add | Op::Sub | Op::SDiv | Op::FAdd | Op::FSub | Op::FMul | Op::FDiv
+    )
 }
 
 impl<T: Target> Compiler<T> {
@@ -1928,7 +1931,7 @@ impl<T: Target> Compiler<T> {
         cc: Cc,
     ) -> Option<Inst> {
         if ty != Ty::I64
-            || !matches!(cc, Cc::Eq | Cc::Ne)
+            || !matches!(cc, Cc::Eq | Cc::Ne | Cc::Ult | Cc::Ule | Cc::Ugt | Cc::Uge)
             || self.is_const(a)
             || !self.is_const(b)
             || !(0..=127).contains(&self.kbits[b as usize])

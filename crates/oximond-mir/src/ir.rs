@@ -372,6 +372,9 @@ pub fn is_coldable(op: Op) -> bool {
         op,
         Op::I2F
             | Op::Sar
+            | Op::Add
+            | Op::Sub
+            | Op::SDiv
             | Op::FAdd
             | Op::FSub
             | Op::FMul

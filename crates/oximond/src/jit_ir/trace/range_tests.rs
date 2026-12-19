@@ -896,3 +896,41 @@ fn an_invariant_shift_gets_a_check_of_its_own() {
         assert_eq!(plan.keys.len(), 4);
     }
 }
+
+#[test]
+fn keyless_option_keeps_counted_induction_without_table_keys() {
+    let spec = LoopSpec {
+        reads: vec![],
+        write: None,
+        ..LoopSpec::upward(false)
+    };
+    let ir = counted_loop(&spec);
+    assert_eq!(RangePlan::with(&ir, RangeOptions::default()), None);
+    let keyless = RangeOptions {
+        keyless: true,
+        ..RangeOptions::default()
+    };
+    let plan = RangePlan::with(&ir, keyless).expect("keyless plan");
+    assert!(plan.checks.is_empty());
+    assert!(plan.keys.is_empty());
+    assert_eq!(plan.inductions.len(), 1);
+    assert!(versioning_pays(&plan, ir.body.len()));
+    // A tests_first loop without keys is not picked up by keyless alone.
+    let first = LoopSpec {
+        tests_first: true,
+        reads: vec![],
+        write: None,
+        ..LoopSpec::upward(false)
+    };
+    assert_eq!(
+        RangePlan::with(
+            &counted_loop(&first),
+            RangeOptions {
+                keyless: true,
+                tests_first: true,
+                ..RangeOptions::default()
+            }
+        ),
+        None
+    );
+}

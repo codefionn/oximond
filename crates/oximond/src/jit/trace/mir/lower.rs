@@ -425,6 +425,17 @@ struct Saved {
     inits: Vec<Val>,
 }
 
+/// The largest tree (instructions of every member's preheader and body) that
+/// gets a keyless range plan. The fast loop of a keyless plan carries the
+/// induction's integer copy, its step and its end beside what the guarded
+/// loop holds, and a float induction the body reads stays as well. In a small
+/// body that folds the bound and fuel checks into one compare (for_sum
+/// -27%). In a larger one the extra live values spill in the loop and a side
+/// that rejoins converts the copy again, which costs more than the fold
+/// saves: with no limit control/branching ran 17% and control/loop_in_call
+/// 32% more instructions, and with 14 table/hash_write 3% more.
+const KEYLESS_MAX_TREE: usize = 12;
+
 /// Whether the preheader of `ir` calls into the VM or stores into a table.
 fn preheader_calls(ir: &TraceIr) -> bool {
     ir.preheader.iter().any(|instruction| {
@@ -564,6 +575,24 @@ struct FastLoop {
     stepped: Vec<Val>,
     /// The loop closes on one compare, see [`Fold`].
     fold: Option<Fold>,
+    /// When the fast loop derives its fuel from the folded induction's
+    /// scaled copy instead of carrying and decrementing fuel per iteration:
+    /// the fuel and the copy at the start of the run, the induction index,
+    /// and its place in `shadows`.
+    derived_fuel: Option<(Val, Val, usize, usize)>,
+    /// True when the loop is an open-induction loop whose `range_checks`
+    /// proved `length < fuel`, so the poll exit is unreachable and fuel is
+    /// derived from the copy for exit stubs only.
+    open_no_poll: bool,
+    /// Bindings whose proven boolean `ArraySet`s were proved solid with their
+    /// border outside the loop's slot range in [`Lowerer::range_checks`], so
+    /// any non-reference slot (`tag < STRING`) can be overwritten in place.
+    proven_fill: Vec<u32>,
+    /// Non-induction integer keys `(binding, key)` of the form
+    /// `(x % K) + c` (`K > 0`, `c >= 1`) whose upper bound `K + c - 1 <= len`
+    /// was proved once in [`Lowerer::range_checks`], so the per-iteration
+    /// `Ult` bounds check is elided in the fast loop.
+    bounded_keys: Vec<(u32, ValueId)>,
     /// The loop's header is lowered: accesses with proven keys skip their
     /// bounds checks.
     active: bool,
@@ -597,6 +626,9 @@ struct Limit {
 struct Fold {
     induction: usize,
     upward: bool,
+    /// The bound guard stands at the top of the body on the current value
+    /// (`while i <= limit`), rather than at the bottom on the stepped value.
+    tests_first: bool,
     /// The bound guard the loop's end stands for.
     guard: GuardId,
     condition: ValueId,
@@ -804,6 +836,180 @@ fn bound_compare(
                 && left != right)
                 .then_some((index, held, induction.tested.is_none()))
         })
+}
+
+/// The induction the fast loop can close on, with the guard that holds it to
+/// its bound: see [`Lowerer::fold_candidate`].
+/// If `key` is an integer expression of the form `(x % K) + c` where `K > 0`
+/// and `c >= 1`, returns the inclusive upper bound `K + c - 1` on `key` (so
+/// `0 <= key - 1 < K + c - 1`). Lua's integer floor modulo with a positive
+/// divisor always produces a value in `0..=K-1`.
+fn bounded_key_upper(ir: &TraceIr, key: ValueId) -> Option<i64> {
+    if ir.value_type(key) != Some(TraceType::Integer) {
+        return None;
+    }
+    let TraceOp::Arithmetic {
+        op: ArithmeticOp::Add,
+        left,
+        right,
+    } = defining_op(ir, key)?
+    else {
+        return None;
+    };
+    let int_const = |v: ValueId| match defining_op(ir, v) {
+        Some(TraceOp::Constant(TraceScalar::Integer(n))) => Some(*n),
+        _ => None,
+    };
+    let (base, addend) = match (int_const(*left), int_const(*right)) {
+        (None, Some(c)) if c >= 1 => (*left, c),
+        (Some(c), None) if c >= 1 => (*right, c),
+        _ => return None,
+    };
+    let TraceOp::Arithmetic {
+        op: ArithmeticOp::Modulo,
+        right: divisor,
+        ..
+    } = defining_op(ir, base)?
+    else {
+        return None;
+    };
+    let k = int_const(*divisor)?;
+    if k <= 0 {
+        return None;
+    }
+    let upper = k.checked_add(addend - 1)?;
+    (upper <= MAX_RANGE_TERM).then_some(upper)
+}
+
+/// Marks integer `x + c` instructions (where `c` is a constant) cold when they
+/// are only read by exit snapshots and as the `key` of `ArrayLoad`/`NumberLoad`/
+/// `ArrayStore` (where [`Lowerer::index_checked`] unwraps `sum_with_constant`
+/// directly without reading the sum in the loop).
+fn mark_cold_key_adds(ir: &TraceIr, seed: &[ValueId], cold: &mut [bool], used_hot: &mut Vec<bool>) {
+    used_hot.clear();
+    used_hot.resize(ir.values.len(), false);
+    for &v in seed {
+        used_hot[v.index()] = true;
+    }
+    match &ir.terminator {
+        TraceTerminator::LoopBack { args } | TraceTerminator::TailCall { args, .. } => {
+            for &arg in args {
+                used_hot[arg.index()] = true;
+            }
+        }
+        TraceTerminator::Return { value } => {
+            if let Some(v) = value {
+                used_hot[v.index()] = true;
+            }
+        }
+        TraceTerminator::Link { snapshot } | TraceTerminator::LinkLoop { snapshot, .. } => {
+            ir.snapshots[snapshot.index()].for_each_value(|v| {
+                used_hot[v.index()] = true;
+            });
+        }
+        TraceTerminator::Exit { .. } => {}
+    }
+    for inst in &ir.body {
+        let skipped_key = match inst.op {
+            TraceOp::ArrayLoad {
+                key,
+                past_end: false,
+                ..
+            }
+            | TraceOp::NumberLoad { key, .. }
+            | TraceOp::ArrayStore { key, .. } => Some(key),
+            _ => None,
+        };
+        let mut seen = 0;
+        inst.op.operands(|op| {
+            if Some(op) == skipped_key {
+                seen += 1;
+            }
+        });
+        inst.op.operands(|op| {
+            if Some(op) != skipped_key || seen != 1 {
+                used_hot[op.index()] = true;
+            }
+        });
+    }
+    let is_int_const = |v: ValueId| {
+        matches!(
+            defining_op(ir, v),
+            Some(TraceOp::Constant(TraceScalar::Integer(_)))
+        )
+    };
+    for inst in &ir.body {
+        let Some(result) = inst.result else {
+            continue;
+        };
+        if used_hot[result.index()] || ir.value_type(result) != Some(TraceType::Integer) {
+            continue;
+        }
+        if let TraceOp::Arithmetic {
+            op: ArithmeticOp::Add,
+            left,
+            right,
+        } = inst.op
+            && (is_int_const(left) ^ is_int_const(right))
+        {
+            cold[result.index()] = true;
+        }
+    }
+}
+
+fn fold_candidate_of(
+    ir: &TraceIr,
+    plan: &RangePlan,
+    args: &[ValueId],
+) -> Option<(usize, ValueId, bool, GuardId, bool)> {
+    let mut found: Vec<(usize, usize, ValueId, bool, GuardId, bool, bool)> = Vec::new();
+    for (at, instruction) in ir.body.iter().enumerate() {
+        let TraceOp::GuardBranch {
+            condition,
+            expected,
+            guard,
+        } = instruction.op
+        else {
+            continue;
+        };
+        let Some(compare) = defining_op(ir, condition) else {
+            continue;
+        };
+        let Some((index, next, on_next)) = bound_compare(ir, plan, args, compare) else {
+            continue;
+        };
+        let TraceOp::Compare {
+            comparison, left, ..
+        } = compare
+        else {
+            continue;
+        };
+        let (below, ..) =
+            limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
+        found.push((index, at, condition, expected, guard, below, !on_next));
+    }
+    (0..plan.inductions.len()).find_map(|index| {
+        let mut guards = found.iter().filter(|entry| entry.0 == index);
+        let &(_, at, condition, expected, guard, below, tests_first) = guards.next()?;
+        if guards.next().is_some() || below != plan.inductions[index].upward {
+            return None;
+        }
+        let ok = if tests_first {
+            // A top-of-body guard folds when nothing before it has effects or
+            // defines values other than the compare itself and constants, so
+            // checking it once on entry and then at the back edge preserves
+            // every exit snapshot and guard order.
+            ir.body[..at].iter().all(|instruction| {
+                instruction.result == Some(condition)
+                    || matches!(instruction.op, TraceOp::Constant(_))
+            })
+        } else {
+            ir.body[at + 1..]
+                .iter()
+                .all(|instruction| computes_only(&instruction.op))
+        };
+        ok.then_some((index, condition, expected, guard, tests_first))
+    })
 }
 
 fn class(ty: TraceType) -> Option<Ty> {
@@ -1084,6 +1290,11 @@ impl<'a> Lowerer<'a, '_> {
         // `Join`, below which the array words are read again and the plan is
         // checked against them, and never straight to the fast loop.
         let resizes = resizes_beside_sets(root);
+        let has_preheader_calls = preheader_calls(root);
+        let has_moves_words = root.preheader.iter().chain(&root.body).any(|instruction| {
+            Self::moves_words(&instruction.op)
+                && !matches!(instruction.op, TraceOp::ArraySet { .. })
+        });
         let range = (tier != OptimizationTier::Baseline
             && options.opt_flags.contains(TracingOptFlags::RANGE_PROOFS)
             && !function_tree
@@ -1103,25 +1314,35 @@ impl<'a> Lowerer<'a, '_> {
                         sets: true,
                         tests_first: true,
                         open: true,
+                        keyless: !root.counted
+                            && !has_moves_words
+                            && !has_preheader_calls
+                            && tree_size <= KEYLESS_MAX_TREE,
                     },
                 )
             })
             .flatten()
-            .filter(|plan| versioning_pays(plan, tree_size));
-        if range.is_some() {
+            .filter(|plan| {
+                versioning_pays(plan, tree_size)
+                    && (!plan.keys.is_empty()
+                        || (!root.counted
+                            && !has_moves_words
+                            && !has_preheader_calls
+                            && matches!(&root.terminator, TraceTerminator::LoopBack { args } if fold_candidate_of(root, plan, args).is_some())))
+            });
+        if let Some(plan) = range.as_ref() {
             // A range-proven loop whose preheader calls into the VM is one
-            // this backend has not been shown to run like Cranelift's yet.
-            if preheader_calls(root) {
+            // this backend has not been shown to run like Cranelift's yet;
+            // a keyless plan makes no assumptions about arrays and runs after
+            // the preheader unchanged.
+            if !plan.keys.is_empty() && has_preheader_calls {
                 return Err(Reject::new(
                     "range-proven loop whose preheader calls into the VM",
                 ));
             }
             // The sets of the body are proven: the fast loop stores them in
             // place, and the guarded loop reads the words again after each.
-            if root.preheader.iter().chain(&root.body).any(|instruction| {
-                Self::moves_words(&instruction.op)
-                    && !matches!(instruction.op, TraceOp::ArraySet { .. })
-            }) {
+            if has_moves_words {
                 return Err(Reject::new(
                     "range-proven loop in a tree with a call that moves array words",
                 ));
@@ -1362,6 +1583,7 @@ impl<'a> Lowerer<'a, '_> {
             &mut self.s.cold,
             &mut hot,
         );
+        mark_cold_key_adds(ir, &[], &mut self.s.cold, &mut hot);
         self.s.hot = hot;
     }
 
@@ -1389,7 +1611,7 @@ impl<'a> Lowerer<'a, '_> {
         // is no use inside the loop.
         let folded = self
             .fold_candidate(plan, args)
-            .map(|(index, _, _, guard)| (guard.index(), &plan.inductions[index]));
+            .map(|(index, _, _, guard, _)| (guard.index(), &plan.inductions[index]));
         let mut seed = Vec::new();
         for &(guard, _) in &self.members[0].attached {
             if let Some(info) = ir.guards.get(guard) {
@@ -1409,14 +1631,17 @@ impl<'a> Lowerer<'a, '_> {
                 });
             }
         }
-        // An integer induction is dropped only where a range check holds
-        // its start inside an array, so the copy is its value times 16.
+        // An integer induction is dropped where a range check (or a keyless
+        // plan's entry bound check) holds its start inside `[-2^40, 2^40]`,
+        // so the copy is its value times 16.
         let mut dropped: Vec<bool> = plan
             .inductions
             .iter()
             .enumerate()
             .map(|(index, induction)| {
-                induction.float || plan.checks.iter().any(|check| check.induction == index)
+                induction.float
+                    || plan.checks.is_empty()
+                    || plan.checks.iter().any(|check| check.induction == index)
             })
             .collect();
         let mut hot = mem::take(&mut self.s.hot);
@@ -1504,6 +1729,7 @@ impl<'a> Lowerer<'a, '_> {
                 break;
             }
         }
+        mark_cold_key_adds(ir, &seed, &mut self.s.cold_fast, &mut hot);
         self.s.hot = hot;
         dropped
     }
@@ -1679,6 +1905,18 @@ impl<'a> Lowerer<'a, '_> {
         let made = self.f.select_any(cmp.cc, cmp.a, cmp.b, one, zero);
         self.s.vals[index] = made;
         Ok(made)
+    }
+
+    /// The MIR value of an invariant `value` read by the range checks before
+    /// the loop body runs: a constant defined in the body is materialized
+    /// directly rather than waiting for the body to define it.
+    fn range_val(&mut self, value: ValueId) -> Res<Val> {
+        if self.s.vals[value.index()] == NONE
+            && let Some(TraceOp::Constant(scalar)) = defining_op(self.ir, value)
+        {
+            return self.scalar(*scalar);
+        }
+        self.get(value)
     }
 
     fn set(&mut self, result: Option<ValueId>, val: Val) {
@@ -2977,19 +3215,52 @@ impl<'a> Lowerer<'a, '_> {
         }
         let carried = starts.len() as Val;
         self.fold_end()?;
-        starts.push(self.fuel);
-        if self.counted {
-            starts.push(self.budget);
+        let derived_fuel = if self.member == 0
+            && !self.counted
+            && let Some(fast) = self.fast.as_ref()
+        {
+            // Not where sides rejoin the loop: a rejoining side hands over its
+            // own fuel, which a header without a fuel parameter does not take
+            // (unaudited), and short loops entered through a side pay for the
+            // derivation at every exit: control/short_inner ran 4% and
+            // table/hash_read_small under lua54 11% more instructions.
+            if let Some(fold) = fast.fold
+                && !self.rejoin
+                && !self.has_inner_side(Some(fold.guard))
+            {
+                let (at, copy_start) = self.copy_of(fold.induction);
+                Some((self.fuel, copy_start, fold.induction, at))
+            } else if fast.open_no_poll {
+                let (at, copy_start) = self.copy_of(0);
+                Some((self.fuel, copy_start, 0, at))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(fast) = self.fast.as_mut() {
+            fast.derived_fuel = derived_fuel;
         }
-        // The fast version carries the integer copies of its float
-        // inductions after the fuel (and the budget).
+        if derived_fuel.is_none() {
+            starts.push(self.fuel);
+            if self.counted {
+                starts.push(self.budget);
+            }
+        }
+        // The fast version carries the integer copies of its inductions
+        // after the fuel (and the budget).
         if let Some(fast) = &self.fast {
             starts.extend(fast.shadows.iter().map(|(_, copy)| *copy));
         }
         let first = self.f.header(&starts);
         self.s.list = starts;
-        self.fuel = first + carried;
-        let after = self.after_fuel();
+        let after = if derived_fuel.is_some() {
+            first + carried
+        } else {
+            self.fuel = first + carried;
+            self.after_fuel()
+        };
         if let Some(fast) = self.fast.as_mut() {
             for (at, (_, copy)) in fast.shadows.iter_mut().enumerate() {
                 *copy = after + at as Val;
@@ -2998,6 +3269,10 @@ impl<'a> Lowerer<'a, '_> {
             fast.scaled.clear();
             fast.stepped.clear();
             fast.stepped.resize(fast.shadows.len(), NONE);
+        }
+        if let Some((fuel_start, copy_start, induction, at)) = derived_fuel {
+            let copy_now = self.fast.as_ref().expect("checked").shadows[at].1;
+            self.fuel = self.derive_fuel(fuel_start, copy_start, copy_now, induction, true);
         }
         let mut k = 0;
         for (index, (param, arg)) in ir.loop_params.iter().zip(args).enumerate() {
@@ -3061,6 +3336,17 @@ impl<'a> Lowerer<'a, '_> {
             let closed = self.close_folded(args, poll, &mut next, &copies);
             self.s.list = next;
             return closed;
+        }
+        if self.member == 0
+            && self
+                .fast
+                .as_ref()
+                .is_some_and(|fast| fast.open_no_poll && fast.derived_fuel.is_some())
+        {
+            next.extend(copies);
+            self.f.back(&next);
+            self.s.list = next;
+            return Ok(());
         }
         // One unit of fuel per iteration; the poll exit when it is gone.
         let one = self.iconst(1);
@@ -3327,7 +3613,7 @@ impl<'a> Lowerer<'a, '_> {
                 continue;
             }
             let float = plan.inductions[check.induction].float;
-            let mut value = self.get(shift.value)?;
+            let mut value = self.range_val(shift.value)?;
             if shift.negated {
                 value = negate(self, float, value);
             }
@@ -3387,7 +3673,7 @@ impl<'a> Lowerer<'a, '_> {
             // An open induction has no bound: its loads compare their keys
             // with the length (`Self::proven_off`).
             if let Some(bound) = induction.bound.filter(|_| !folded) {
-                let bound = self.get(bound)?;
+                let bound = self.range_val(bound)?;
                 if induction.upward {
                     within(self, bound, None, Some(last));
                 } else {
@@ -3424,7 +3710,7 @@ impl<'a> Lowerer<'a, '_> {
             } else {
                 (-MAX_RANGE_TERM, -1)
             };
-            let step = self.get(value)?;
+            let step = self.range_val(value)?;
             let whole = if float {
                 let whole = integral(self, step);
                 between(self, whole, low, high);
@@ -3469,13 +3755,34 @@ impl<'a> Lowerer<'a, '_> {
         let mut shadows = Vec::new();
         for (index, induction) in plan.inductions.iter().enumerate() {
             let start = self.get(ir.loop_params[induction.root].value)?;
+            let has_checks = plan.checks.iter().any(|check| check.induction == index);
             if !induction.float {
-                // An integer start was held to its arrays above.
+                if !has_checks {
+                    #[allow(clippy::cast_possible_truncation, reason = "2^40")]
+                    let most = MAX_INTEGER_BOUND as i64;
+                    let low = self.iconst(-most);
+                    let high = self.iconst(most);
+                    within(self, start, Some(low), Some(high));
+                }
+                // An integer start was held to its arrays (or `[-2^40, 2^40]`) above.
                 let four = self.iconst(4);
                 shadows.push((index, self.f.bin(Op::Shl, start, four)));
                 continue;
             }
             let whole = integral(self, start);
+            // Reject `-0.0`: `I2F(F2I(-0.0)) == -0.0`, so `integral` accepts
+            // it, but the scaled integer copy `0` cannot preserve negative
+            // zero's sign bit in exits or `close_folded`.
+            let start_bits = self.f.bits(start);
+            let neg_zero = self.iconst(i64::MIN);
+            self.prove(Cc::Ne, start_bits, neg_zero, entry);
+            if !has_checks {
+                #[allow(clippy::cast_possible_truncation, reason = "2^40")]
+                let most = MAX_INTEGER_BOUND as i64;
+                let low = self.iconst(-most);
+                let high = self.iconst(most);
+                within(self, whole, Some(low), Some(high));
+            }
             // The start inside `[first, last]` of each array it indexes with
             // no shift (the shifted ones were compared as floats above).
             for check in &plan.checks {
@@ -3522,16 +3829,57 @@ impl<'a> Lowerer<'a, '_> {
             };
             open_ends.push((key.binding, key.offset, end));
         }
+        // For a single open induction with a constant power-of-two step and no
+        // side exits in the body: if `length < fuel`, the open-end guard exits
+        // before fuel can run out, so the fast loop drops its poll check and
+        // derives fuel from the scaled copy in exit stubs only.
+        let open_no_poll = self.member == 0
+            && !self.counted
+            && folding.is_none()
+            && plan.inductions.len() == 1
+            && plan.inductions[0].bound.is_none()
+            && matches!(
+                plan.inductions[0].step,
+                RangeStep::Constant(step) if step > 0 && step.unsigned_abs().is_power_of_two()
+            )
+            && !self.has_inner_side(None)
+            && !open_ends.is_empty();
+        if open_no_poll {
+            let binding = open_ends[0].0;
+            let len = self.words_of(binding)?.len;
+            self.prove(Cc::Lt, len, self.fuel, entry);
+        }
         let limits = self.bound_limits(&plan, &steps, args, entry)?;
-        let fold = folding.map(|(induction, condition, expected, guard)| Fold {
+        let fold = folding.map(|(induction, condition, expected, guard, tests_first)| Fold {
             induction,
             upward: plan.inductions[induction].upward,
+            tests_first,
             guard,
             condition,
             expected,
             range_end: NONE,
             end: NONE,
         });
+        if let Some(fold) = fold
+            && fold.tests_first
+        {
+            let Some(limit) = limits
+                .iter()
+                .find(|limit| limit.condition == fold.condition && limit.expected == fold.expected)
+            else {
+                return self.reject("folded tests_first loop without its limit");
+            };
+            let copy_start = shadows
+                .iter()
+                .find(|(index, _)| *index == fold.induction)
+                .map(|(_, copy)| *copy)
+                .expect("folded induction has a copy");
+            // If iteration 0 already fails the top-of-body bound, run the
+            // guarded loop so it leaves through the bound guard directly.
+            self.prove(limit.cc, copy_start, limit.at_start, entry);
+        }
+        let proven_fill = self.prove_fast_fills(&plan, &shadows, entry)?;
+        let bounded_keys = self.prove_bounded_keys(&plan, entry)?;
         Ok(FastLoop {
             plan,
             shadows,
@@ -3539,15 +3887,78 @@ impl<'a> Lowerer<'a, '_> {
             open_ends,
             dropped,
             fold,
+            derived_fuel: None,
+            open_no_poll,
             steps,
             shifts: shifts
                 .into_iter()
                 .map(|(shift, _, integer)| (shift, integer))
                 .collect(),
+            proven_fill,
+            bounded_keys,
             active: false,
             scaled: Vec::new(),
             stepped: Vec::new(),
         })
+    }
+
+    /// In [`Lowerer::range_checks`]: for a non-resizing tree, finds integer
+    /// keys of the form `(x % K) + c` (`K > 0`, `c >= 1`, `K + c - 1 <= MAX_RANGE_TERM`)
+    /// on `ArrayLoad`/`NumberLoad`/`ArrayStore`, proves `words.len >= K + c - 1`
+    /// once before the loop, and returns the proven `(binding, key)` pairs so
+    /// [`Self::index_checked`] can skip the per-iteration `Ult` bounds guard.
+    fn prove_bounded_keys(
+        &mut self,
+        plan: &RangePlan,
+        entry: (u32, u32),
+    ) -> Res<Vec<(u32, ValueId)>> {
+        if self.member != 0 || self.lazy || self.moves_words_somewhere() {
+            return Ok(Vec::new());
+        }
+        let ir = self.ir;
+        let mut max_by_binding: Vec<(u32, i64)> = Vec::new();
+        let mut keys: Vec<(u32, ValueId)> = Vec::new();
+        for inst in &ir.body {
+            let (binding, key) = match inst.op {
+                TraceOp::ArrayLoad {
+                    binding,
+                    key,
+                    past_end: false,
+                    ..
+                }
+                | TraceOp::NumberLoad { binding, key, .. }
+                | TraceOp::ArrayStore { binding, key, .. } => (binding, key),
+                _ => continue,
+            };
+            if !self.members[0].ir.bindings[binding as usize].is_array()
+                || plan.key(binding, key).is_some()
+            {
+                continue;
+            }
+            let Some(upper) = bounded_key_upper(ir, key) else {
+                continue;
+            };
+            if let Some(slot) = max_by_binding.iter_mut().find(|(b, _)| *b == binding) {
+                slot.1 = slot.1.max(upper);
+            } else {
+                max_by_binding.push((binding, upper));
+            }
+            if !keys.contains(&(binding, key)) {
+                keys.push((binding, key));
+            }
+        }
+        let mut proved_bindings: Vec<u32> = Vec::new();
+        for (binding, upper) in max_by_binding {
+            let words = self.words_of(binding)?;
+            if words.len == NONE {
+                continue;
+            }
+            let bound = self.iconst(upper);
+            self.prove(Cc::Uge, words.len, bound, entry);
+            proved_bindings.push(binding);
+        }
+        keys.retain(|(binding, _)| proved_bindings.contains(binding));
+        Ok(keys)
     }
 
     /// The guards of the root's body that hold the next value of a float
@@ -3604,7 +4015,7 @@ impl<'a> Lowerer<'a, '_> {
             let Some(bound) = induction.bound else {
                 continue;
             };
-            let bound = self.get(bound)?;
+            let bound = self.range_val(bound)?;
             if !held[index] {
                 held[index] = true;
                 if induction.float {
@@ -3674,50 +4085,61 @@ impl<'a> Lowerer<'a, '_> {
         &self,
         plan: &RangePlan,
         args: &[ValueId],
-    ) -> Option<(usize, ValueId, bool, GuardId)> {
-        let ir = self.ir;
+    ) -> Option<(usize, ValueId, bool, GuardId, bool)> {
         if self.counted || self.member != 0 {
             return None;
         }
-        let mut found: Vec<(usize, usize, ValueId, bool, GuardId, bool)> = Vec::new();
-        for (at, instruction) in ir.body.iter().enumerate() {
-            let TraceOp::GuardBranch {
-                condition,
-                expected,
-                guard,
-            } = instruction.op
-            else {
-                continue;
-            };
-            let Some(compare) = defining_op(ir, condition) else {
-                continue;
-            };
-            // A guard on the value the iteration starts with stays where it
-            // is: its exit reads that iteration's values.
-            let Some((index, next, true)) = bound_compare(ir, plan, args, compare) else {
-                continue;
-            };
-            let TraceOp::Compare {
-                comparison, left, ..
-            } = compare
-            else {
-                continue;
-            };
-            let (below, ..) =
-                limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
-            found.push((index, at, condition, expected, guard, below));
-        }
-        (0..plan.inductions.len()).find_map(|index| {
-            let mut guards = found.iter().filter(|entry| entry.0 == index);
-            let &(_, at, condition, expected, guard, below) = guards.next()?;
-            if guards.next().is_some() || below != plan.inductions[index].upward {
-                return None;
-            }
-            ir.body[at + 1..]
-                .iter()
-                .all(|instruction| computes_only(&instruction.op))
-                .then_some((index, condition, expected, guard))
+        fold_candidate_of(self.ir, plan, args)
+    }
+
+    /// Whether any guard of the root's body other than `skip` enters a side
+    /// trace.
+    fn has_inner_side(&self, skip: Option<GuardId>) -> bool {
+        let ir = self.members[0].ir;
+        self.members[0].attached.iter().any(|&(guard, _)| {
+            skip.is_none_or(|skip| guard != skip.index())
+                && ir
+                    .body
+                    .iter()
+                    .any(|instruction| instruction.op.guard().is_some_and(|id| id.index() == guard))
         })
+    }
+
+    /// Derives the remaining fuel from `fuel_start`, `copy_start` and the
+    /// current scaled copy `copy_now` of `induction`:
+    /// `fuel_start - (copy_now - copy_start) / step16`, using a shift when
+    /// the step is a power-of-two constant. When `cold` is set, the
+    /// computation is marked cold so only exit stubs run it.
+    fn derive_fuel(
+        &mut self,
+        fuel_start: Val,
+        copy_start: Val,
+        copy_now: Val,
+        induction: usize,
+        cold: bool,
+    ) -> Val {
+        let step = self.fast.as_ref().expect("a fast loop").plan.inductions[induction].step;
+        let step16 = self.step16(induction);
+        let prev = self.f.cold;
+        self.f.cold = cold;
+        let taken = match step {
+            RangeStep::Constant(step) if step.unsigned_abs().is_power_of_two() => {
+                let diff = if step > 0 {
+                    self.f.bin(Op::Sub, copy_now, copy_start)
+                } else {
+                    self.f.bin(Op::Sub, copy_start, copy_now)
+                };
+                let shift = 4 + step.unsigned_abs().trailing_zeros() as u8;
+                self.f.sar_cold(diff, shift)
+            }
+            _ => {
+                let diff = self.f.bin(Op::Sub, copy_now, copy_start);
+                self.f.bin(Op::SDiv, diff, step16)
+            }
+        };
+        let remaining = self.f.bin(Op::Sub, fuel_start, taken);
+        self.f.cold = prev;
+        remaining
     }
 
     /// Whether the guard on `condition` is the one the fast loop being
@@ -3809,9 +4231,6 @@ impl<'a> Lowerer<'a, '_> {
                 self.nearer(upward, end, scaled)
             };
         }
-        if end == NONE {
-            return self.reject("folded loop without a range check");
-        }
         if let Some(fold) = self.fast.as_mut().and_then(|fast| fast.fold.as_mut()) {
             fold.range_end = end;
         }
@@ -3828,9 +4247,26 @@ impl<'a> Lowerer<'a, '_> {
         let Some(fold) = self.fast.as_ref().and_then(|fast| fast.fold) else {
             return Ok(());
         };
+        let limit_end = if fold.tests_first {
+            self.fast
+                .as_ref()
+                .expect("checked above")
+                .limits
+                .iter()
+                .find(|limit| limit.condition == fold.condition && limit.expected == fold.expected)
+                .map_or(NONE, |limit| limit.at_start)
+        } else {
+            NONE
+        };
+        let bound = match (fold.range_end, limit_end) {
+            (NONE, NONE) => return Ok(()),
+            (a, NONE) => a,
+            (NONE, b) => b,
+            (a, b) => self.nearer(fold.upward, a, b),
+        };
         let (_, copy) = self.copy_of(fold.induction);
         let out = if fold.upward { Cc::Gt } else { Cc::Lt };
-        let open = self.f.begin_if(out, copy, fold.range_end);
+        let open = self.f.begin_if(out, copy, bound);
         let snap = self.transfer_snapshot(args, false, self.fuel)?;
         let (zero, one) = (self.iconst(0), self.iconst(1));
         let mut inst = Inst::new(Op::Guard, Ty::I64);
@@ -3889,38 +4325,42 @@ impl<'a> Lowerer<'a, '_> {
         else {
             return self.reject("folded loop without its limit");
         };
-        let Some(binding) = fast
+        let binding = fast
             .plan
             .checks
             .iter()
             .find(|check| check.induction == fold.induction)
-            .map(|check| check.binding)
-        else {
-            return self.reject("folded loop without a range check");
-        };
+            .map(|check| check.binding);
         let cap = match fast.plan.inductions[fold.induction].step {
             RangeStep::Constant(step) => (1 << 60) / (16 * step.abs().max(1)),
             RangeStep::Invariant { .. } => FOLD_FUEL_CAP,
         };
-        let length = self.words_of(binding)?.len;
-        if length == NONE {
-            return self.reject("range check on an array binding without a length");
-        }
         let (_, copy) = self.copy_of(fold.induction);
         let step = self.step16(fold.induction);
-        let end = self.nearer(fold.upward, limit, fold.range_end);
-        let open = self.f.begin_if(Cc::Lt, self.fuel, length);
-        let cap = self.iconst(cap);
-        let fuel = self.f.select_any(Cc::Lt, self.fuel, cap, self.fuel, cap);
-        let span = self.f.bin(Op::Mul, fuel, step);
-        let reach = self.f.bin(Op::Add, copy, span);
-        let short = self.iconst(if fold.upward { -1 } else { 1 });
-        let reach = self.f.bin(Op::Add, reach, short);
-        // The limit is the value the select keeps in place (its false arm),
-        // so the entry that skips the block finds it where the join reads it.
-        let nearer = if fold.upward { Cc::Lt } else { Cc::Gt };
-        let held = self.f.select_any(nearer, reach, end, reach, end);
-        let end = self.f.end_if(open, &[(held, end)]);
+        let clamp_fuel = |this: &mut Self, end: Val| {
+            let cap = this.iconst(cap);
+            let fuel = this.f.select_any(Cc::Lt, this.fuel, cap, this.fuel, cap);
+            let span = this.f.bin(Op::Mul, fuel, step);
+            let reach = this.f.bin(Op::Add, copy, span);
+            let short = this.iconst(if fold.upward { -1 } else { 1 });
+            let reach = this.f.bin(Op::Add, reach, short);
+            // The limit is the value the select keeps in place (its false arm),
+            // so the entry that skips the block finds it where the join reads it.
+            let nearer = if fold.upward { Cc::Lt } else { Cc::Gt };
+            this.f.select_any(nearer, reach, end, reach, end)
+        };
+        let end = if let Some(binding) = binding {
+            let length = self.words_of(binding)?.len;
+            if length == NONE {
+                return self.reject("range check on an array binding without a length");
+            }
+            let end = self.nearer(fold.upward, limit, fold.range_end);
+            let open = self.f.begin_if(Cc::Lt, self.fuel, length);
+            let held = clamp_fuel(self, end);
+            self.f.end_if(open, &[(held, end)])
+        } else {
+            clamp_fuel(self, limit)
+        };
         if let Some(fold) = self.fast.as_mut().and_then(|fast| fast.fold.as_mut()) {
             fold.end = end;
         }
@@ -3997,28 +4437,31 @@ impl<'a> Lowerer<'a, '_> {
         else {
             return self.reject("folded loop without its limit");
         };
-        let dropped: Vec<usize> = (0..fast.plan.inductions.len())
-            .filter(|index| fast.dropped[*index])
-            .collect();
+        let induction_count = fast.plan.inductions.len();
+        let derived = fast.derived_fuel;
         let (at, _) = self.copy_of(fold.induction);
         let stepped = copies[at];
         let one = self.iconst(1);
         let zero = self.iconst(0);
-        let remaining = self.f.bin(Op::Sub, self.fuel, one);
+        let remaining_carried = derived.is_none().then(|| self.f.bin(Op::Sub, self.fuel, one));
         // The exits of the block are filled inside it, from its values:
         // no guard outside the block leaves through them.
         let out = if fold.upward { Cc::Gt } else { Cc::Lt };
         let open = self.f.begin_if(out, stepped, fold.end);
         let mut saved: Vec<(usize, Val)> = Vec::new();
-        for index in dropped {
+        for index in 0..induction_count {
+            let is_dropped = self.fast.as_ref().expect("checked above").dropped[index];
             let (at, _) = self.copy_of(index);
             let step = self.step16(index);
             let started = self.f.bin(Op::Sub, copies[at], step);
             // Cold: an exit that stores one computes it, and a side that
-            // takes one has it made here.
+            // takes one has it made here. Recomputing `old` from the stepped
+            // copy for non-dropped inductions too lets the loop step its
+            // parameter in place instead of copying the old value across the
+            // back edge just for the closing guard's exit.
             let float = self.fast.as_ref().expect("checked above").plan.inductions[index].float;
             let old = self.uncopied(started, float);
-            let new = self.uncopied(copies[at], float);
+            let new = is_dropped.then(|| self.uncopied(copies[at], float));
             let fast = self.fast.as_ref().expect("checked above");
             let induction = &fast.plan.inductions[index];
             for (param, info) in ir.loop_params.iter().enumerate() {
@@ -4027,40 +4470,89 @@ impl<'a> Lowerer<'a, '_> {
                     self.s.vals[info.value.index()] = old;
                 }
             }
-            let stepped = args[induction.root].index();
-            saved.push((stepped, self.s.vals[stepped]));
-            self.s.vals[stepped] = new;
+            if let Some(new) = new {
+                let stepped = args[induction.root].index();
+                saved.push((stepped, self.s.vals[stepped]));
+                self.s.vals[stepped] = new;
+            }
         }
-        let before = self.f.bin(Op::Add, remaining, one);
-        self.fuel = before;
-        let condition = fold.condition.index();
-        let failed = self.iconst(i64::from(!fold.expected));
-        let passed = self.s.vals[condition];
-        self.s.vals[condition] = failed;
-        let guarded = self.guard_cc(limit.cc, stepped, limit.at_next, fold.guard);
-        self.s.vals[condition] = passed;
-        guarded?;
-        self.fuel = remaining;
-        let snap = self.fill_exit(poll)?;
-        let mut inst = Inst::new(Op::Guard, Ty::I64);
-        inst.cc = Cc::Gt;
-        inst.a = remaining;
-        inst.b = zero;
-        inst.c = snap;
-        self.f.push(inst);
-        let snap = self.transfer_snapshot(args, true, remaining)?;
-        let mut inst = Inst::new(Op::Guard, Ty::I64);
-        inst.cc = Cc::Eq;
-        inst.a = zero;
-        inst.b = one;
-        inst.c = snap;
-        inst.d = 0;
-        self.f.push(inst);
+        let remaining = match remaining_carried {
+            Some(remaining) => remaining,
+            None => {
+                let (fuel_start, copy_start, induction, _) = derived.expect("checked");
+                self.derive_fuel(fuel_start, copy_start, stepped, induction, false)
+            }
+        };
+        if fold.tests_first {
+            // In a top-of-body guard (`while i <= limit`), the poll at the end
+            // of the completed iteration runs before the next iteration's bound
+            // guard, and the bound guard sees the next iteration's loop
+            // parameters and remaining fuel.
+            self.fuel = remaining;
+            let snap = self.fill_exit(poll)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Gt;
+            inst.a = remaining;
+            inst.b = zero;
+            inst.c = snap;
+            self.f.push(inst);
+            let mut param_nexts = Vec::with_capacity(ir.loop_params.len());
+            for (index, param) in ir.loop_params.iter().enumerate() {
+                param_nexts.push((param.value.index(), self.get(args[index])?));
+            }
+            for &(idx, next_val) in &param_nexts {
+                saved.push((idx, self.s.vals[idx]));
+                self.s.vals[idx] = next_val;
+            }
+            let condition = fold.condition.index();
+            let failed = self.iconst(i64::from(!fold.expected));
+            let passed = self.s.vals[condition];
+            self.s.vals[condition] = failed;
+            let guarded = self.guard_cc(limit.cc, stepped, limit.at_next, fold.guard);
+            self.s.vals[condition] = passed;
+            guarded?;
+            let snap = self.transfer_snapshot(args, true, remaining)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Eq;
+            inst.a = zero;
+            inst.b = one;
+            inst.c = snap;
+            inst.d = 0;
+            self.f.push(inst);
+        } else {
+            let before = self.f.bin(Op::Add, remaining, one);
+            self.fuel = before;
+            let condition = fold.condition.index();
+            let failed = self.iconst(i64::from(!fold.expected));
+            let passed = self.s.vals[condition];
+            self.s.vals[condition] = failed;
+            let guarded = self.guard_cc(limit.cc, stepped, limit.at_next, fold.guard);
+            self.s.vals[condition] = passed;
+            guarded?;
+            self.fuel = remaining;
+            let snap = self.fill_exit(poll)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Gt;
+            inst.a = remaining;
+            inst.b = zero;
+            inst.c = snap;
+            self.f.push(inst);
+            let snap = self.transfer_snapshot(args, true, remaining)?;
+            let mut inst = Inst::new(Op::Guard, Ty::I64);
+            inst.cc = Cc::Eq;
+            inst.a = zero;
+            inst.b = one;
+            inst.c = snap;
+            inst.d = 0;
+            self.f.push(inst);
+        }
         self.f.end_if(open, &[]);
         for (index, val) in saved.into_iter().rev() {
             self.s.vals[index] = val;
         }
-        next.push(remaining);
+        if let Some(remaining) = remaining_carried {
+            next.push(remaining);
+        }
         next.extend_from_slice(copies);
         self.f.back(next);
         #[cfg(test)]
@@ -6242,6 +6734,17 @@ impl<'a> Lowerer<'a, '_> {
     /// side's copy for the guarded loop, which a slot of another type enters,
     /// would run the rest of the loop with the checks.
     fn index_within(&mut self, words: Words, key: ValueId, guard: GuardId, shift: u32) -> Res<Off> {
+        self.index_within_binding(None, words, key, guard, shift)
+    }
+
+    fn index_within_binding(
+        &mut self,
+        binding: Option<u32>,
+        words: Words,
+        key: ValueId,
+        guard: GuardId,
+        shift: u32,
+    ) -> Res<Off> {
         let miss = self.member == 0 && self.slow && self.s.proven_guards.contains(&guard.index());
         // Only a key the induction has yet to bring into the array is worth
         // the checks again: below slot 1 for one that moves up, past the
@@ -6254,7 +6757,15 @@ impl<'a> Lowerer<'a, '_> {
             .iter()
             .find(|(proven, _)| miss && *proven == key.index())
             .map(|(_, upward)| *upward);
-        self.index_checked(words, key, guard, shift, upward)
+        let bounded = binding.is_some_and(|binding| {
+            self.member == 0
+                && !self.slow
+                && self
+                    .fast
+                    .as_ref()
+                    .is_some_and(|fast| fast.active && fast.bounded_keys.contains(&(binding, key)))
+        });
+        self.index_checked(words, key, guard, shift, upward, bounded)
     }
 
     /// [`Self::index_within`]; `behind` is the direction of the induction
@@ -6267,6 +6778,7 @@ impl<'a> Lowerer<'a, '_> {
         guard: GuardId,
         shift: u32,
         behind: Option<bool>,
+        bounded: bool,
     ) -> Res<Off> {
         let constant_slot = match self.s.konst[key.index()] {
             Some(TraceScalar::Float(number))
@@ -6327,7 +6839,9 @@ impl<'a> Lowerer<'a, '_> {
                 self.key_miss = false;
                 came?;
             }
-            self.guard_cc(Cc::Ult, index, words.len, guard)?;
+            if !bounded {
+                self.guard_cc(Cc::Ult, index, words.len, guard)?;
+            }
             index
         };
         if shift == 0 {
@@ -6372,7 +6886,7 @@ impl<'a> Lowerer<'a, '_> {
             }
             _ => match self.proven_off(binding, key, guard)? {
                 Some(off) => off,
-                None => self.index_within(words, key, guard, 4)?,
+                None => self.index_within_binding(Some(binding), words, key, guard, 4)?,
             },
         };
         let tag = self.load8(words.base, off, 0);
@@ -6445,7 +6959,7 @@ impl<'a> Lowerer<'a, '_> {
         let words = self.words_of(binding)?;
         let off = match self.proven_off(binding, key, guard)? {
             Some(off) => off,
-            None => self.index_within(words, key, guard, 4)?,
+            None => self.index_within_binding(Some(binding), words, key, guard, 4)?,
         };
         let tag = self.load8(words.base, off, 0);
         let payload = i64::from(NATIVE_VALUE_PAYLOAD_OFFSET);
