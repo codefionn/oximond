@@ -840,11 +840,11 @@ fn bound_compare(
 
 /// The induction the fast loop can close on, with the guard that holds it to
 /// its bound: see [`Lowerer::fold_candidate`].
-/// If `key` is an integer expression of the form `(x % K) + c` where `K > 0`
-/// and `c >= 1`, returns the inclusive upper bound `K + c - 1` on `key` (so
-/// `0 <= key - 1 < K + c - 1`). Lua's integer floor modulo with a positive
-/// divisor always produces a value in `0..=K-1`.
-fn bounded_key_upper(ir: &TraceIr, key: ValueId) -> Option<i64> {
+/// An integer key of the form `(x % K) + c` with constants `K > 0` and
+/// `c >= 1` whose greatest slot count `K + c - 1` is at most
+/// [`MAX_RANGE_TERM`]: `x`, `K` and `c`. The integer modulo floors, so the
+/// key lies in `c..=K + c - 1` whatever the sign of `x`.
+fn bounded_key(ir: &TraceIr, key: ValueId) -> Option<(ValueId, i64, i64)> {
     if ir.value_type(key) != Some(TraceType::Integer) {
         return None;
     }
@@ -867,8 +867,8 @@ fn bounded_key_upper(ir: &TraceIr, key: ValueId) -> Option<i64> {
     };
     let TraceOp::Arithmetic {
         op: ArithmeticOp::Modulo,
+        left: dividend,
         right: divisor,
-        ..
     } = defining_op(ir, base)?
     else {
         return None;
@@ -878,7 +878,7 @@ fn bounded_key_upper(ir: &TraceIr, key: ValueId) -> Option<i64> {
         return None;
     }
     let upper = k.checked_add(addend - 1)?;
-    (upper <= MAX_RANGE_TERM).then_some(upper)
+    (upper <= MAX_RANGE_TERM).then_some((*dividend, k, addend))
 }
 
 /// Marks integer `x + c` instructions (where `c` is a constant) cold when they
@@ -3890,7 +3890,7 @@ impl<'a> Lowerer<'a, '_> {
             self.prove(limit.cc, copy_start, limit.at_start, entry);
         }
         let proven_fill = self.prove_fast_fills(&plan, &shadows, entry)?;
-        let bounded_keys = self.prove_bounded_keys(&plan, entry)?;
+        let bounded_keys = self.prove_bounded_keys(&plan, args, entry)?;
         Ok(FastLoop {
             plan,
             shadows,
@@ -3915,29 +3915,63 @@ impl<'a> Lowerer<'a, '_> {
 
     /// In [`Lowerer::range_checks`]: for a non-resizing tree, finds integer
     /// keys of the form `(x % K) + c` (`K > 0`, `c >= 1`, `K + c - 1 <= MAX_RANGE_TERM`)
-    /// on `ArrayLoad`/`NumberLoad`/`ArrayStore`, proves `words.len >= K + c - 1`
-    /// once before the loop, and returns the proven `(binding, key)` pairs so
-    /// [`Self::index_checked`] can skip the per-iteration `Ult` bounds guard.
+    /// on the accesses that take the elision (a scalar `ArrayLoad`, a
+    /// `NumberLoad`, an `ArrayStore`), proves once before the loop that
+    /// every slot such a key can name is inside its array, and returns the
+    /// proven `(binding, key)` pairs so [`Self::index_checked`] can skip the
+    /// per-iteration `Ult` bounds guard.
+    ///
+    /// The slots of a key go up to `K + c - 1` in general. Where `x` is an
+    /// upward integer induction that starts at zero or above (its root, or a
+    /// parameter that [`rides`] it), `x % K` is at most `x`, and `x` is at
+    /// most the greater of its start and its bound in every iteration, after
+    /// the guard on the bound when that guard tests the value the iteration
+    /// starts with. A link that goes straight to the fast loop continues the
+    /// run (`fast_link`: the root's value stepped by the root's step and
+    /// held to the root's bound), so the proof of the entry covers it. The proof is then
+    /// `length >= min(K - 1, max(start, bound)) + c`, which a table shorter
+    /// than `K + c - 1` passes when the loop stays inside it: `t[i % 1000 +
+    /// 1]` over 500 slots with `i` below 500. A proof that fails sends the
+    /// whole loop to the guarded version, so the weaker one matters: the
+    /// constant proof ran such a loop 19% slower than the fast loop with the
+    /// guard in it.
     fn prove_bounded_keys(
         &mut self,
         plan: &RangePlan,
+        args: &[ValueId],
         entry: (u32, u32),
     ) -> Res<Vec<(u32, ValueId)>> {
         if self.member != 0 || self.lazy || self.moves_words_somewhere() {
             return Ok(Vec::new());
         }
         let ir = self.ir;
+        // Per binding: the greatest constant slot count its keys need.
         let mut max_by_binding: Vec<(u32, i64)> = Vec::new();
+        // The keys on an induction: the binding, the induction, `K` and `c`.
+        let mut ranged: Vec<(u32, usize, i64, i64)> = Vec::new();
         let mut keys: Vec<(u32, ValueId)> = Vec::new();
-        for inst in &ir.body {
+        for (at, inst) in ir.body.iter().enumerate() {
             let (binding, key) = match inst.op {
+                // A load of a reference goes through `array_element_ref`,
+                // which keeps its guard: it would only add to the proof.
                 TraceOp::ArrayLoad {
                     binding,
                     key,
+                    expected,
                     past_end: false,
                     ..
+                } if !matches!(
+                    expected,
+                    TraceType::Table
+                        | TraceType::Closure
+                        | TraceType::Thread
+                        | TraceType::Nil
+                        | TraceType::StringRef
+                ) =>
+                {
+                    (binding, key)
                 }
-                | TraceOp::NumberLoad { binding, key, .. }
+                TraceOp::NumberLoad { binding, key, .. }
                 | TraceOp::ArrayStore { binding, key, .. } => (binding, key),
                 _ => continue,
             };
@@ -3946,29 +3980,77 @@ impl<'a> Lowerer<'a, '_> {
             {
                 continue;
             }
-            let Some(upper) = bounded_key_upper(ir, key) else {
+            let Some((dividend, modulus, addend)) = bounded_key(ir, key) else {
                 continue;
             };
-            if let Some(slot) = max_by_binding.iter_mut().find(|(b, _)| *b == binding) {
-                slot.1 = slot.1.max(upper);
+            let induction = plan.inductions.iter().position(|induction| {
+                !induction.float
+                    && induction.upward
+                    && induction
+                        .bound
+                        .is_some_and(|bound| ir.value_type(bound) == Some(TraceType::Integer))
+                    && induction.tested.is_none_or(|guard| at > guard)
+                    && ir
+                        .loop_params
+                        .iter()
+                        .position(|param| param.value == dividend)
+                        .is_some_and(|param| rides(ir, induction, args, param))
+            });
+            if let Some(induction) = induction {
+                if !ranged.contains(&(binding, induction, modulus, addend)) {
+                    ranged.push((binding, induction, modulus, addend));
+                }
             } else {
-                max_by_binding.push((binding, upper));
+                let upper = modulus + addend - 1;
+                if let Some(slot) = max_by_binding.iter_mut().find(|(b, _)| *b == binding) {
+                    slot.1 = slot.1.max(upper);
+                } else {
+                    max_by_binding.push((binding, upper));
+                }
             }
             if !keys.contains(&(binding, key)) {
                 keys.push((binding, key));
             }
         }
         let mut proved_bindings: Vec<u32> = Vec::new();
+        let mut unproved_bindings: Vec<u32> = Vec::new();
         for (binding, upper) in max_by_binding {
             let words = self.words_of(binding)?;
             if words.len == NONE {
+                unproved_bindings.push(binding);
                 continue;
             }
             let bound = self.iconst(upper);
             self.prove(Cc::Uge, words.len, bound, entry);
             proved_bindings.push(binding);
         }
-        keys.retain(|(binding, _)| proved_bindings.contains(binding));
+        for (binding, induction, modulus, addend) in ranged {
+            let words = self.words_of(binding)?;
+            if words.len == NONE {
+                unproved_bindings.push(binding);
+                continue;
+            }
+            let induction = &plan.inductions[induction];
+            let start = self.get(ir.loop_params[induction.root].value)?;
+            let bound = self.range_val(induction.bound.expect("a ranged key has a bound"))?;
+            // `min(K - 1, max(start, bound)) + c` for a start at zero or
+            // above, `K + c - 1` below it: a negative `x` has any remainder.
+            let top = self.f.select(Cc::Gt, start, bound, start, bound);
+            let last = self.iconst(modulus - 1);
+            let most = self.f.select(Cc::Lt, top, last, top, last);
+            let addend = self.iconst(addend);
+            let within = self.f.bin(Op::Add, most, addend);
+            let whole = self.f.bin(Op::Add, last, addend);
+            let zero = self.iconst(0);
+            let need = self.f.select(Cc::Ge, start, zero, within, whole);
+            self.prove(Cc::Uge, words.len, need, entry);
+            if !proved_bindings.contains(&binding) {
+                proved_bindings.push(binding);
+            }
+        }
+        keys.retain(|(binding, _)| {
+            proved_bindings.contains(binding) && !unproved_bindings.contains(binding)
+        });
         Ok(keys)
     }
 
