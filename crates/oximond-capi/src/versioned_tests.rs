@@ -1920,3 +1920,313 @@ fn element_transfers_read_the_top_and_pop_it_on_every_kind_of_stack() {
         lua_close(l);
     }
 }
+
+// Traces that call C functions which write tables the trace holds rows for.
+//
+// A trace keeps a row (the storage addresses) per table it reads and skips
+// the refresh after a host call that counted no table write, or checks one
+// version byte per table when few writes were counted. These tests build such
+// a trace and have the C function change the tables behind it, through the C
+// API as a host would. The interpreter is the reference.
+
+thread_local! {
+    /// What `poke` does on this thread: the mode, its parameter, and the calls so far.
+    static POKE: std::cell::Cell<(Poke, u64, u64)> = const { std::cell::Cell::new((Poke::Quiet, 0, 0)) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Poke {
+    /// Writes nothing.
+    Quiet,
+    /// Overwrites fields and an array slot the trace read.
+    Overwrite,
+    /// Adds keys until the hash part and the array part move.
+    Rehash,
+    /// Swaps metatables in and out under the fields the trace reads.
+    Metatable,
+    /// Writes a table the trace never reads, on every call.
+    Unrelated,
+    /// Writes the config table a multiple of the version byte's range in one
+    /// call, and again split over two calls in a row.
+    WrapInC,
+    /// Appends to the log table the loop appends to. Between two such calls
+    /// the trace's append helper stores 122 times, and those count like the
+    /// C function's.
+    WrapWithHelpers,
+}
+
+/// How often `poke` changes something. Coprime to the 16 records and the 64
+/// array slots, so every one of them is hit.
+const POKE_PERIOD: u64 = 61;
+
+/// Pushes field `name` of the world table, upvalue 1 of `poke`.
+unsafe fn push_world(l: *mut lua_State, name: &CStr) {
+    assert_eq!(oxi_getfield(l, UPVALUES - 1, name.as_ptr()), 0);
+}
+
+/// Stores `number` under the string `key` in the table on top, with `lua_settable`.
+unsafe fn set_keyed(l: *mut lua_State, key: &str, number: f64) {
+    lua_pushlstring(l, key.as_ptr().cast(), key.len());
+    lua_pushnumber(l, number);
+    assert_eq!(oxi_settable(l, -3), 0);
+}
+
+/// `poke(a, b)`: returns `a + b` after changing the tables of the world as the
+/// thread's mode says.
+unsafe extern "C" fn poke(l: *mut lua_State) -> c_int {
+    unsafe {
+        let sum = lua_tonumber(l, 1) + lua_tonumber(l, 2);
+        let (mode, parameter, calls) = POKE.get();
+        let calls = calls + 1;
+        POKE.set((mode, parameter, calls));
+        let round = calls / POKE_PERIOD;
+        let phase = calls % POKE_PERIOD;
+        let top = lua_gettop(l);
+        match mode {
+            Poke::Quiet => {}
+            Poke::Overwrite if phase == 0 => {
+                push_world(l, c"cfg");
+                set_number(l, -2, c"scale", 0.5 + (round % 7) as f64 * 0.25);
+                push_world(l, c"recs");
+                lua_rawgeti(l, -1, (calls % 16 + 1) as RawIndex);
+                set_number(l, -2, c"a", calls as f64 * 0.001);
+                push_world(l, c"arr");
+                lua_pushnumber(l, calls as f64 * 0.5);
+                lua_rawseti(l, -2, (calls % 64 + 1) as RawIndex);
+            }
+            Poke::Rehash if phase == 0 => {
+                push_world(l, c"cfg");
+                for extra in 0..40 {
+                    set_keyed(l, &format!("g{calls}_{extra}"), 1.0);
+                }
+                push_world(l, c"recs");
+                lua_rawgeti(l, -1, (calls % 16 + 1) as RawIndex);
+                for extra in 0..10 {
+                    set_keyed(l, &format!("r{calls}_{extra}"), 1.0);
+                }
+                push_world(l, c"arr");
+                let length = 64 + (round - 1) * 100;
+                for extra in 1..=100 {
+                    lua_pushnumber(l, 0.0);
+                    lua_rawseti(l, -2, (length + extra) as RawIndex);
+                }
+            }
+            Poke::Metatable => match phase {
+                0 => {
+                    // `cfg.weight` now comes from the fallback, 3.0.
+                    push_world(l, c"cfg");
+                    push(l, Value::Nil);
+                    assert_eq!(oxi_setfield(l, -2, c"weight".as_ptr()), 0);
+                    push_world(l, c"meta");
+                    lua_setmetatable(l, -2);
+                }
+                10 => {
+                    // And one record's `b`, 5.0.
+                    push_world(l, c"recs");
+                    lua_rawgeti(l, -1, (calls % 16 + 1) as RawIndex);
+                    push(l, Value::Nil);
+                    assert_eq!(oxi_setfield(l, -2, c"b".as_ptr()), 0);
+                    push_world(l, c"meta");
+                    lua_setmetatable(l, -2);
+                }
+                30 => {
+                    push_world(l, c"cfg");
+                    push(l, Value::Nil);
+                    lua_setmetatable(l, -2);
+                    set_number(l, -2, c"weight", 0.75);
+                }
+                _ => {}
+            },
+            Poke::Unrelated => {
+                push_world(l, c"other");
+                set_number(l, -2, c"last", sum);
+            }
+            Poke::WrapInC if phase == 0 || phase == 20 || phase == 21 => {
+                // `parameter` writes in all: at once, or split over two calls.
+                let (writes, last) = match phase {
+                    0 => (parameter, true),
+                    20 => (parameter / 2, false),
+                    _ => (parameter - parameter / 2, true),
+                };
+                push_world(l, c"cfg");
+                for write in 0..writes {
+                    if write + 1 == writes && last {
+                        set_number(l, -2, c"scale", 0.5 + (round % 5) as f64 * 0.5);
+                    } else if write < 30 {
+                        set_keyed(l, &format!("n{calls}_{write}"), 1.0);
+                    } else {
+                        set_number(l, -2, c"pad", write as f64);
+                    }
+                }
+            }
+            Poke::WrapWithHelpers if phase == 0 => {
+                // Appends past the two elements the loop appended itself.
+                push_world(l, c"log");
+                let length = lua_objlen(l, -1) as u64;
+                for write in 1..=parameter {
+                    lua_pushnumber(l, -((calls + write) as f64));
+                    lua_rawseti(l, -2, (length + write) as RawIndex);
+                }
+            }
+            _ => {}
+        }
+        settop(l, top);
+        lua_pushnumber(l, sum);
+        1
+    }
+}
+
+/// What a run of the poked loop gave: the results of the measured drives,
+/// and how many host calls native traces made during them.
+#[derive(Debug)]
+struct Poked {
+    results: Vec<Value>,
+    trace_calls: u64,
+}
+
+/// Runs `driver` (a loop over the world's tables that calls `poke` once per
+/// iteration) with `poke` in `mode`. A tracing state first runs the loop with
+/// a quiet `poke` until a trace has called it, which changes nothing, so both
+/// kinds of state start the measured drives from the same tables.
+unsafe fn poked_loop(execution: c_int, driver: &CStr, mode: Poke, parameter: u64) -> Poked {
+    unsafe {
+        let l = state_in_mode(execution);
+        run_chunk(
+            l,
+            "local cfg = { scale = 0.5, bias = 1.25, limit = 12.0, weight = 0.75, pad = 0 } \
+             local recs, arr, log = {}, {}, {} \
+             for k = 1, 16 do \
+               recs[k] = { x = k * 1.5, y = k * 0.5, z = k * 0.25, w = k + 1.0, a = 1.0, b = 2.0 } \
+             end \
+             for k = 1, 64 do arr[k] = k * 0.125 end \
+             world = { cfg = cfg, recs = recs, arr = arr, log = log, other = { last = 0 }, \
+                       meta = { __index = { weight = 3.0, b = 5.0 } } } \
+             function drive(n) \
+               local f = poke \
+               local acc, cnt = 0.0, 0 \
+               for i = 1, n do \
+                 local idx = (i - 1) % 16 + 1 \
+                 local r = recs[idx] \
+                 local aidx = (i - 1) % 64 + 1 \
+                 local av = arr[aidx] \
+                 local px = r.x * cfg.scale + r.y * cfg.weight \
+                 local py = r.z + r.w * cfg.bias + av \
+                 local h = f(px, py) \
+                 local d = h + r.a * cfg.scale + r.b * cfg.weight + arr[aidx] \
+                 if d > cfg.limit then cnt = cnt + 1 end \
+                 acc = acc + d \
+               end \
+               return acc + cnt \
+             end \
+             function drive_storing(n) \
+               local f, start = poke, #log \
+               local acc, cnt = 0.0, 0 \
+               for i = 1, n do \
+                 local idx = (i - 1) % 16 + 1 \
+                 local r = recs[idx] \
+                 local aidx = (i - 1) % 64 + 1 \
+                 local av = arr[aidx] \
+                 log[#log + 1] = av \
+                 log[#log + 1] = i \
+                 local px = r.x * cfg.scale + r.y * cfg.weight \
+                 local py = r.z + r.w * cfg.bias + av \
+                 local h = f(px, py) \
+                 local d = h + r.a * cfg.scale + r.b * cfg.weight + arr[aidx] + log[#log] \
+                 if d > cfg.limit then cnt = cnt + 1 end \
+                 acc = acc + d \
+               end \
+               return acc + cnt + (#log - start) \
+             end",
+        );
+        oxi_getglobal(l, c"world".as_ptr());
+        lua_pushcclosure(l, poke, 1);
+        assert_eq!(oxi_setglobal(l, c"poke".as_ptr()), 0);
+        POKE.set((Poke::Quiet, 0, 0));
+        if execution == 1 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while vm(l).jit_statistics().host_trace_calls == 0
+                && std::time::Instant::now() < deadline
+            {
+                let (status, result) = call_global(l, driver, &[Value::Number(2000.0)]);
+                assert_eq!(status, 0, "{result:?}");
+            }
+        }
+        let before = vm(l).jit_statistics().host_trace_calls;
+        POKE.set((mode, parameter, 0));
+        let mut results = Vec::new();
+        for _ in 0..3 {
+            let (status, result) = call_global(l, driver, &[Value::Number(1500.0)]);
+            assert_eq!(status, 0, "{result:?}");
+            results.push(result);
+        }
+        let trace_calls = vm(l).jit_statistics().host_trace_calls - before;
+        POKE.set((Poke::Quiet, 0, 0));
+        lua_close(l);
+        Poked {
+            results,
+            trace_calls,
+        }
+    }
+}
+
+/// Runs the poked loop interpreted and traced and checks the results agree
+/// and that the trace made host calls while `poke` was changing tables.
+fn poked_matches_the_interpreter(driver: &CStr, mode: Poke, parameter: u64) {
+    let interpreted = unsafe { poked_loop(0, driver, mode, parameter) };
+    let traced = unsafe { poked_loop(1, driver, mode, parameter) };
+    assert_eq!(
+        traced.results, interpreted.results,
+        "{mode:?}/{parameter}: the trace and the interpreter disagree"
+    );
+    assert!(
+        traced.trace_calls >= POKE_PERIOD,
+        "{mode:?}/{parameter}: the trace made {} host calls, too few to meet a change",
+        traced.trace_calls
+    );
+}
+
+#[test]
+fn a_trace_sees_fields_a_c_function_it_calls_overwrites() {
+    poked_matches_the_interpreter(c"drive", Poke::Overwrite, 0);
+}
+
+#[test]
+fn a_trace_sees_tables_a_c_function_it_calls_rehashes() {
+    poked_matches_the_interpreter(c"drive", Poke::Rehash, 0);
+}
+
+#[test]
+fn a_trace_sees_metatables_a_c_function_it_calls_changes() {
+    poked_matches_the_interpreter(c"drive", Poke::Metatable, 0);
+}
+
+#[test]
+fn a_trace_keeps_its_rows_when_a_c_function_writes_another_table() {
+    poked_matches_the_interpreter(c"drive", Poke::Unrelated, 0);
+}
+
+/// The version of a table is one byte. 256 writes in one host call, or in two
+/// in a row, bring it back to what the trace recorded, with the table
+/// rehashed and a field changed in between. A check that ignores the wrap
+/// keeps a stale row at 256 and a debug build's row check fires. The counts
+/// around 256 cover a store that bumps twice or not at all.
+#[test]
+fn a_trace_sees_writes_that_wrap_the_version_byte_inside_c() {
+    for writes in [254, 255, 256, 257, 258, 512] {
+        poked_matches_the_interpreter(c"drive", Poke::WrapInC, writes);
+    }
+}
+
+/// The same wrap, reached with the trace's own stores. The loop appends to a
+/// table twice per iteration through a helper, which bumps the version like
+/// any store, and `poke` appends to the same table once every 61 calls. With
+/// 133 appends from C the byte is back where the run's bindings recorded it,
+/// although no single call counted 255 writes. A check that bounds the writes
+/// of one call only keeps the stale length and this test fails; the counts
+/// around 133 cover a helper that bumps once more or less.
+#[test]
+fn a_trace_sees_writes_that_wrap_the_version_byte_with_its_own_stores() {
+    for writes in [131, 132, 133, 134, 135, 136] {
+        poked_matches_the_interpreter(c"drive_storing", Poke::WrapWithHelpers, writes);
+    }
+}
