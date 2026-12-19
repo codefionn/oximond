@@ -49,6 +49,12 @@ impl RegisterSet {
         self.0[(register >> 6) as usize] & (1 << (register & 63)) != 0
     }
 
+    /// The raw 256-bit word representation.
+    #[must_use]
+    pub const fn words(self) -> [u64; 4] {
+        self.0
+    }
+
     /// Adds `register` to the set.
     pub const fn insert(&mut self, register: u8) {
         self.0[(register >> 6) as usize] |= 1 << (register & 63);

@@ -3047,7 +3047,6 @@ use crate::bytecode::Chunk;
 use crate::compat::{CompatibilityProfile, ExecutionMode};
 use crate::jit::{CompilationId, CompiledTrace, OptimizationTier, SubmitError, TraceCompileError};
 use crate::jit_ir::trace::{TraceId, TraceIr, TraceSide};
-use crate::jit_ir::{observable_registers, register_set_contains};
 use crate::runtime::alloc_phase::{self, Phase};
 use crate::runtime::{ThreadHandle, Value};
 use cache::{
@@ -3060,14 +3059,11 @@ use policy::{
     COVERED_WINDOW, LONG_COOLDOWN, MAX_RECORDING_RESTARTS, MAX_REPEAT_RESTARTS, MAX_SIDE_TRACES,
     SiteState, SiteTable, TRACE_HOT_THRESHOLD, TRACE_QUEUE_CAPACITY, attempt_limit, classify_abort,
 };
-use recorder::{ClosedTrace, RecordLimits, Recorder, SharedLiveness, Step, WakeCandidate};
+use recorder::{ClosedTrace, RecordLimits, Recorder, Step, WakeCandidate};
 pub(crate) use recorder::{HookPoint, HookSource, Surroundings};
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
-
-/// Chunks whose liveness the policy keeps.
-const MAX_LIVENESS_CHUNKS: usize = 16;
 
 pub use coverage::{Coverage, CoverageState};
 pub(crate) use nest::{LoopSpan, loops_of};
@@ -3351,9 +3347,6 @@ pub(crate) struct TracePolicy {
     next_trace_id: u32,
     /// Number of loop-header consults, so tests can see the dispatch point.
     consults: u64,
-    /// Liveness per chunk address for the recorder. The weak handle keeps the
-    /// address from being reused while the entry lives.
-    liveness: FxHashMap<usize, (Weak<Chunk>, SharedLiveness)>,
     /// The guard the recording in progress continues, when it is a side
     /// recording. `recorder` is set exactly when this or a root recording is
     /// in progress.
@@ -3467,7 +3460,6 @@ impl TracePolicy {
             epoch: 0,
             next_trace_id: 0,
             consults: 0,
-            liveness: FxHashMap::default(),
             side_target: None,
             side_candidate: None,
             vmcall_landed: None,
@@ -4046,24 +4038,6 @@ impl TracePolicy {
         TraceDispatch::Interpret
     }
 
-    /// The shared liveness cache of `chunk`, creating it on first use.
-    fn liveness_of(&mut self, chunk: &Arc<Chunk>) -> SharedLiveness {
-        if self.liveness.len() >= MAX_LIVENESS_CHUNKS {
-            self.liveness
-                .retain(|_, (chunk, _)| chunk.strong_count() > 0);
-            if self.liveness.len() >= MAX_LIVENESS_CHUNKS {
-                self.liveness.clear();
-            }
-        }
-        Arc::clone(
-            &self
-                .liveness
-                .entry(policy::chunk_address(chunk))
-                .or_insert_with(|| (Arc::downgrade(chunk), SharedLiveness::default()))
-                .1,
-        )
-    }
-
     fn begin_recording(&mut self, stats: &mut TraceStatistics, header: &LoopHeader<'_>) {
         let _phase = alloc_phase::enter(Phase::Recording);
         if self.broker_full_skips > 0 {
@@ -4116,7 +4090,6 @@ impl TracePolicy {
             Vec::new()
         };
         self.profile = Some(header.profile);
-        let liveness = self.liveness_of(header.chunk);
         let recorder = Recorder::new(
             Arc::clone(header.chunk),
             header.depth,
@@ -4142,7 +4115,6 @@ impl TracePolicy {
         .with_limits(self.record_limits);
         self.recorder = Some(Box::new(
             recorder
-                .with_liveness(liveness)
                 .with_counting(self.hooks_installed)
                 .with_home_closure(header.closure)
                 .with_rebuilt_callee_frames(self.rebuild_callee_frames)
@@ -4528,11 +4500,23 @@ impl TracePolicy {
         if recorder.met_long_inner_loop() || !(site_at.is_counted_latch || site_at.is_while_jump) {
             return false;
         }
+        // If the callee loop we met is already covered by a compiled trace
+        // tree, restarting to unroll that loop nest into the caller only
+        // blows LimitExceeded or duplicates the covering tree.
+        if let Some((_, inner_header)) = site_at.branch_back
+            && self
+                .sites
+                .site(at.chunk, inner_header)
+                .is_some_and(|inner| inner.state == SiteState::Covered)
+        {
+            return false;
+        }
         let (chunk, header) = (Arc::clone(recorder.chunk()), recorder.site_pc());
         let Some(site) = self.sites.site_mut(&chunk, header) else {
             return false;
         };
-        if site.head.is_some() || site.restarts >= MAX_RECORDING_RESTARTS {
+        if site.head.is_some() || site.restarts >= MAX_RECORDING_RESTARTS || site.unroll_overflowed
+        {
             return false;
         }
         site.restarts += 1;
@@ -5680,10 +5664,16 @@ impl TracePolicy {
         }
         // A side that ended in front of a loop: the loop is recorded next,
         // from the state the side's exit restores, so that both join the
-        // tree in one compile. An outer side that leaves the outermost loop
-        // around the root likewise gets the code beyond that loop, when the
-        // loop is nearly done.
-        let beyond = (closed.entered_loop.is_none()
+        // tree in one compile. An outer side of the root that leaves the
+        // outermost loop around the root likewise gets the code beyond that
+        // loop, when the loop is nearly done. Only a direct side of the root
+        // (`parent.is_none()`) starts at `(root.latch, root.latch + 1)`, which
+        // is what the beyond-side scout watches; scouting a descendant or
+        // caller-returning side would match the root's outer loop against the
+        // descendant's guards and record unreachable duplicates.
+        let beyond = (target.key.parent.is_none()
+            && recorder.returned_into().is_none()
+            && closed.entered_loop.is_none()
             && recorder.captured().is_empty()
             && self.compile)
             .then(|| native::beyond_anchor(&chunk, trace.tree_ir(), trace.header_pc(), &closed.ir))
@@ -5783,12 +5773,10 @@ impl TracePolicy {
             return false;
         };
         let chunk = Arc::clone(recorder.chunk());
-        let liveness = self.liveness_of(&chunk);
         let loop_recorder =
             Recorder::new_side(chunk, recorder.depth(), header, latch, profile, seed)
                 .with_limits(self.record_limits)
                 .with_captured(Vec::new())
-                .with_liveness(liveness)
                 .with_rebuilt_callee_frames(self.rebuild_callee_frames)
                 .with_value_selects(self.value_selects);
         self.recorder = Some(Box::new(loop_recorder));
@@ -5906,11 +5894,9 @@ impl TracePolicy {
             return false;
         };
         let chunk = Arc::clone(scout.chunk());
-        let liveness = self.liveness_of(&chunk);
         let side_recorder = Recorder::new_side(chunk, scout.depth(), header, latch, profile, seed)
             .with_limits(self.record_limits)
             .with_captured(scout.captured())
-            .with_liveness(liveness)
             .with_rebuilt_callee_frames(self.rebuild_callee_frames)
             .with_value_selects(self.value_selects);
         // The side of a root's guard is an ordinary side; the one behind a
@@ -6284,19 +6270,13 @@ impl TracePolicy {
         true
     }
 
-    /// The guest registers live at `pc` of `chunk`, from the shared liveness.
+    /// The guest registers live at `pc` of `chunk`, from the chunk's liveness.
     fn registers_live_at(&mut self, chunk: &Arc<Chunk>, pc: usize) -> Vec<u16> {
-        let liveness = self.liveness_of(chunk);
-        let sets = liveness.get_or_init(|| observable_registers(chunk));
         let count = usize::from(chunk.register_count);
-        let Some(set) = sets.get(pc) else {
-            // No liveness for the pc: every register may be live.
-            return (0..count).filter_map(|r| u16::try_from(r).ok()).collect();
-        };
+        let set = chunk.observable_registers_at(pc);
         (0..count)
             .filter(|register| {
-                u8::try_from(*register)
-                    .map_or(true, |register| register_set_contains(set, register))
+                u8::try_from(*register).map_or(true, |register| set.contains(register))
             })
             .filter_map(|register| u16::try_from(register).ok())
             .collect()
@@ -6651,7 +6631,6 @@ impl TracePolicy {
         self.broker_full_skips = 0;
         self.outbox.clear();
         self.sites.clear();
-        self.liveness.clear();
         self.queue.clear();
         self.bank.clear();
         drop(self.cache.clear());

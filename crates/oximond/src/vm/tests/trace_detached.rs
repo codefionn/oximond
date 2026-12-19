@@ -184,15 +184,46 @@ fn advance_program(calls: u64) -> String {
 #[test]
 fn a_side_is_compiled_apart_onto_the_exit_of_another_side_compiled_apart() {
     crate::jit::debug_env::sides_apart_for_this_test();
-    // The side that returns into the calling loop ends in front of a loop of
-    // the function, whose side continues its terminal exit, and the last side
-    // links back. Each lands in the tree's code in turn, hanging from the exit
-    // of the one before it.
+    // The side that returns into the calling loop re-enters `advance` and takes
+    // the common arm of a rare check in its root frame, and the failing guard
+    // attaches a second side compiled apart onto that first detached side's exit.
     use super::trace_detached_links::{interpreted, traced};
     let profile = CompatibilityProfile::Lua51;
-    let source = advance_program(12_000);
-    let expected = interpreted(profile, &source);
-    let run = traced(profile, &source);
+    let source = "local bodies = {}
+         for i = 1, 5 do
+             bodies[i] = {x = i * 1.5, y = i * 0.5, vx = 0.01 * i, vy = 0.02, m = 0.1 + i * 0.01}
+         end
+         local function advance(dt)
+             local head = bodies[1]
+             if head.x > 16.0 then
+                 dt = dt * 0.999
+             end
+             for i = 1, #bodies do
+                 local a = bodies[i]
+                 for j = i + 1, #bodies do
+                     local b = bodies[j]
+                     local dx, dy = a.x - b.x, a.y - b.y
+                     local d2 = dx * dx + dy * dy + 0.5
+                     local mag = dt / (d2 * math.sqrt(d2))
+                     a.vx, a.vy = a.vx - dx * b.m * mag, a.vy - dy * b.m * mag
+                     b.vx, b.vy = b.vx + dx * a.m * mag, b.vy + dy * a.m * mag
+                 end
+             end
+             for i = 1, #bodies do
+                 local b = bodies[i]
+                 b.x, b.y = b.x + dt * b.vx, b.y + dt * b.vy
+             end
+         end
+         for _ = 1, 20000 do
+             advance(0.01)
+         end
+         local total = 0
+         for i = 1, #bodies do
+             total = total + bodies[i].x + bodies[i].y + bodies[i].vx + bodies[i].vy
+         end
+         return string.format('%.9f', total)";
+    let expected = interpreted(profile, source);
+    let run = traced(profile, source);
     assert_eq!(run.result, expected.result);
     let stats = &run.stats;
     let vm = run.lua.vm();

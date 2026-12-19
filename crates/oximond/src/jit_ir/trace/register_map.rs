@@ -231,25 +231,31 @@ impl RegisterMap {
         if previous.len() != entries.len() {
             return entries.iter().copied().collect();
         }
-        let mut same = true;
-        let runs: Arc<[Arc<Run>]> = entries
-            .chunks(RUN)
-            .zip(previous.runs.iter())
-            .map(|(chunk, known)| {
-                if known[..chunk.len()] == *chunk {
-                    Arc::clone(known)
-                } else {
-                    same = false;
-                    Arc::new(padded(chunk))
+        let mut runs: Option<Vec<Arc<Run>>> = None;
+        for (run, (chunk, known)) in entries.chunks(RUN).zip(previous.runs.iter()).enumerate() {
+            if known[..chunk.len()] == *chunk {
+                if let Some(runs) = &mut runs {
+                    runs.push(Arc::clone(known));
                 }
-            })
-            .collect();
-        if same {
-            return previous.clone();
+            } else {
+                let made = Arc::new(padded(chunk));
+                match &mut runs {
+                    Some(runs) => runs.push(made),
+                    None => {
+                        let mut copied = Vec::with_capacity(previous.runs.len());
+                        copied.extend_from_slice(&previous.runs[..run]);
+                        copied.push(made);
+                        runs = Some(copied);
+                    }
+                }
+            }
         }
-        Self {
-            len: previous.len,
-            runs,
+        match runs {
+            None => previous.clone(),
+            Some(runs) => Self {
+                len: previous.len,
+                runs: Arc::from(runs),
+            },
         }
     }
 
@@ -265,24 +271,33 @@ impl RegisterMap {
         previous: &Self,
         mut fill: impl FnMut(usize, &mut [RegisterEntry]) -> Result<bool, E>,
     ) -> Result<Self, E> {
-        let mut same = true;
-        let mut runs: Vec<Arc<Run>> = Vec::with_capacity(previous.runs.len());
+        let mut runs: Option<Vec<Arc<Run>>> = None;
         for (run, known) in previous.runs.iter().enumerate() {
             let width = (previous.len() - run * RUN).min(RUN);
             let mut made = [PAD; RUN];
             if fill(run, &mut made[..width])? || same_run(&made, known) {
-                runs.push(Arc::clone(known));
+                if let Some(runs) = &mut runs {
+                    runs.push(Arc::clone(known));
+                }
             } else {
-                same = false;
-                runs.push(Arc::new(made));
+                let made = Arc::new(made);
+                match &mut runs {
+                    Some(runs) => runs.push(made),
+                    None => {
+                        let mut copied = Vec::with_capacity(previous.runs.len());
+                        copied.extend_from_slice(&previous.runs[..run]);
+                        copied.push(made);
+                        runs = Some(copied);
+                    }
+                }
             }
         }
-        if same {
-            return Ok(previous.clone());
-        }
-        Ok(Self {
-            len: previous.len,
-            runs: Arc::from(runs),
+        Ok(match runs {
+            None => previous.clone(),
+            Some(runs) => Self {
+                len: previous.len,
+                runs: Arc::from(runs),
+            },
         })
     }
 

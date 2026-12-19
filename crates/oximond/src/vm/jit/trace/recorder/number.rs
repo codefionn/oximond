@@ -34,7 +34,6 @@ use super::{
     RecKind, Recorder, SnapshotPhase, Sym, TraceAbortReason, TraceScalar, TraceType,
 };
 use crate::jit_ir::trace::NumericOp;
-use crate::jit_ir::{observable_registers, register_set_contains};
 use crate::runtime::{Runtime, TableHandle, Value};
 
 /// The magnitude up to which an integer converts to a float and back exactly.
@@ -132,19 +131,12 @@ impl Recorder {
         if self.number_tags.is_empty() || !self.frames.is_empty() {
             return Ok(());
         }
-        let live = self
-            .liveness
-            .get_or_init(|| observable_registers(&self.chunk))
-            .get(at.pc)
-            .copied();
+        let live = self.chunk.observable_registers_at(at.pc);
         for register in 0..self.regs.len().min(256) {
             if self.number_pair(register).is_none() {
                 continue;
             }
-            let observed = match (live, u8::try_from(register)) {
-                (Some(set), Ok(register)) => register_set_contains(&set, register),
-                _ => true,
-            };
+            let observed = u8::try_from(register).map_or(true, |register| live.contains(register));
             if observed || register >= self.register_count {
                 self.narrow_number(at, register)?;
             }

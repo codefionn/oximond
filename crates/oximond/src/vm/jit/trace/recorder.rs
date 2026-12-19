@@ -657,6 +657,7 @@ use super::nest::{self, LoopSpan};
 use super::stats::TraceAbortReason;
 use crate::bytecode::{Chunk, Constant, Instruction, OpCode, UpvalueSource};
 use crate::compat::{CompatibilityProfile, FloatArith, FloatModulo};
+use crate::jit_ir::Comparison;
 use crate::jit_ir::trace::{
     ArithmeticOp, BindingKind, BoxedSteps, CellAlias, CellSource, Entry, ExternalSlot, FrameId,
     FunctionTrace, HelperEffects, HelperId, HelperType, HostFunction, InlinedFrame, LoopParamInit,
@@ -673,7 +674,6 @@ use crate::jit_ir::trace::{
     loop_types_are_stable, pinned_builtin_identity, pinned_builtin_kind, pinned_native_identity,
     pinned_native_index,
 };
-use crate::jit_ir::{Comparison, RegisterSet, observable_registers, register_set_contains};
 use crate::stdlib::substring_range;
 use crate::vm::arith::{
     call_metamethod_key, integer_to_number, numeric_scalar_result, register_form,
@@ -699,17 +699,13 @@ mod linked;
 mod number;
 mod select;
 mod slot_facts;
-use inline_caught::CaughtCheck;
-use inline_protected::ProtectedTarget;
-pub(crate) use linked::{CallerSeed, NO_CLOSURE};
-
-/// Per-chunk liveness, computed on first use and shared by every recording of
-/// the chunk, so a large chunk pays the fixpoint once.
-pub(crate) type SharedLiveness = Arc<OnceLock<Vec<RegisterSet>>>;
 use crate::runtime::{
     BuiltinFunction, CellHandle, ClosureHandle, DirectNativeKind, NativeFunctionHandle, Runtime,
     TableHandle, ThreadHandle, Value,
 };
+use inline_caught::CaughtCheck;
+use inline_protected::ProtectedTarget;
+pub(crate) use linked::{CallerSeed, NO_CLOSURE};
 use std::sync::Arc;
 
 /// The guest instructions a call through the VM counts for, when the policy
@@ -2348,7 +2344,6 @@ pub(crate) struct Recorder {
     stored_globals: OnceLock<Vec<Box<[u8]>>>,
     /// Whether a tree rooted at this loop could run the loops around it.
     coverable: OnceLock<bool>,
-    liveness: SharedLiveness,
     /// The tag operation of each number operation whose subtype is known only
     /// at run time, by operation index: the float operation holds the
     /// number's value and the tag says whether it is an integer. A register
@@ -2807,7 +2802,6 @@ impl Recorder {
             written_around: OnceLock::new(),
             stored_globals: OnceLock::new(),
             coverable: OnceLock::new(),
-            liveness: SharedLiveness::default(),
             number_tags: std::collections::HashMap::new(),
             number_wanted: false,
             started: false,
@@ -3290,12 +3284,6 @@ impl Recorder {
 
     pub(crate) const fn home_closure(&self) -> Option<ClosureHandle> {
         self.home_closure
-    }
-
-    /// Shares the chunk's liveness cache with this recorder.
-    pub(crate) fn with_liveness(mut self, liveness: SharedLiveness) -> Self {
-        self.liveness = liveness;
-        self
     }
 
     pub(crate) fn chunk(&self) -> &Arc<Chunk> {
@@ -12516,18 +12504,14 @@ impl Recorder {
             .last()
             .filter(|_| self.frames.len() == self.loop_depth)
             .ok_or(TraceAbortReason::Divergence)?;
-        let live = observable_registers(&frame.chunk);
-        let at_header = live.get(self.header);
+        let at_header = frame.chunk.observable_registers_at(self.header);
         let mut params = Vec::new();
         for (register, start) in self.loop_frame_start.iter().enumerate() {
             let end = frame.regs.get(register).copied().unwrap_or(Sym::Carried);
             if end == *start || self.reloaded.iter().any(|(held, _)| *held == register) {
                 continue;
             }
-            let live = match (at_header, u8::try_from(register)) {
-                (Some(set), Ok(narrow)) => register_set_contains(set, narrow),
-                _ => true,
-            };
+            let live = u8::try_from(register).map_or(true, |narrow| at_header.contains(narrow));
             if !live {
                 continue;
             }
@@ -13963,37 +13947,26 @@ impl Recorder {
         // the interpreter resumes, carries no value across the exit.
         // Restoring it would force a typed entry input, and one more trace
         // version for every type a dead temporary takes at the header.
-        let live_in = self
-            .liveness
-            .get_or_init(|| observable_registers(&self.chunk));
-        // The liveness of each later activation's chunk, by IR frame. A
-        // register past the activation's own is not the frame's: dead.
-        let activation_liveness: Vec<(u32, Vec<RegisterSet>)> = self
-            .activation_chunks
-            .iter()
-            .map(|(frame, chunk)| (*frame, observable_registers(chunk)))
-            .collect();
         let guest_registers = self.register_count;
+        let frame_chunk = |frame: u32| -> Option<&Chunk> {
+            if frame == 0 {
+                Some(&self.chunk)
+            } else {
+                self.activation_chunks
+                    .iter()
+                    .find(|(known, _)| *known == frame)
+                    .map(|(_, chunk)| chunk.as_ref())
+            }
+        };
         let observed_in_frame = |frame: u32, pc: usize, register: usize| {
             // A cell or global is visible to the rest of the program.
             if register >= guest_registers {
                 return true;
             }
-            let sets = if frame == 0 {
-                live_in.as_slice()
-            } else {
-                match activation_liveness
-                    .iter()
-                    .find(|(known, _)| *known == frame)
-                {
-                    Some((_, sets)) => sets.as_slice(),
-                    None => return true,
-                }
-            };
-            let (Some(set), Ok(register)) = (sets.get(pc), u8::try_from(register)) else {
+            let (Some(chunk), Ok(register)) = (frame_chunk(frame), u8::try_from(register)) else {
                 return true;
             };
-            register_set_contains(set, register)
+            chunk.observable_registers_at(pc).contains(register)
         };
         // The loop variables a boxed loop does not produce need no value of
         // their own at an exit: the lanes restore them (see
@@ -14003,61 +13976,84 @@ impl Recorder {
                 && observed_in_frame(frame, pc, register)
         };
         let live_at = |pc: usize, register: usize| live_in_frame(0, pc, register);
-        let mut used_by_snapshots = vec![false; count];
-        // A register the outermost inlined call's return writes, which was
-        // dead at the call, has no value to carry into a snapshot inside it.
-        let pending_dead = |pending: Option<(usize, usize, usize)>, frame: u32, register: usize| {
-            pending.is_some_and(|(call_pc, base, results)| {
-                (base..base + results).contains(&register)
-                    && !live_in_frame(frame, call_pc, register)
+        let obs_of = |frame: u32, pc: usize| -> crate::bytecode::RegisterSet {
+            frame_chunk(frame).map_or(crate::bytecode::RegisterSet::ALL, |chunk| {
+                chunk.observable_registers_at(pc)
             })
         };
+        let mut used_by_snapshots = vec![false; count];
         for snapshot in &self.snapshots {
             let pc = snapshot.root_resume;
+            let obs = obs_of(snapshot.root_frame, pc);
+            let pending_obs = snapshot.pending.map(|(call_pc, base, results)| {
+                (base, base + results, obs_of(snapshot.root_frame, call_pc))
+            });
+            let check_unread = snapshot.root_frame == 0 && !self.unread.is_empty();
             for register in 0..count {
-                if sym_of(&snapshot.regs, register) == Sym::Carried
-                    && (used_by_ops[register]
+                if used_by_snapshots[register] {
+                    continue;
+                }
+                if sym_of(&snapshot.regs, register) == Sym::Carried {
+                    let needed = used_by_ops[register]
                         || snapshot
                             .held
                             .is_some_and(|(from, to)| (from..to).contains(&register))
-                        || (live_in_frame(snapshot.root_frame, pc, register)
-                            && !pending_dead(snapshot.pending, snapshot.root_frame, register)))
-                {
-                    used_by_snapshots[register] = true;
+                        || {
+                            let unread = check_unread && self.unread.contains(&register);
+                            let live = !unread
+                                && (register >= guest_registers
+                                    || u8::try_from(register).map_or(true, |r| obs.contains(r)));
+                            live && !pending_obs.is_some_and(|(base, end, call_obs)| {
+                                (base..end).contains(&register)
+                                    && (unread
+                                        || (register < guest_registers
+                                            && u8::try_from(register)
+                                                .is_ok_and(|r| !call_obs.contains(r))))
+                            })
+                        };
+                    if needed {
+                        used_by_snapshots[register] = true;
+                    }
                 }
             }
         }
         // A virtual table a snapshot builds stores the entry values of some
         // registers: those arrive as inputs too.
-        for snapshot in &self.snapshots {
-            for register in 0..count {
-                if let Sym::Virtual(id) = sym_of(&snapshot.regs, register)
-                    && live_in_frame(snapshot.root_frame, snapshot.root_resume, register)
-                {
-                    // The table, and the ones it holds that the exit builds.
-                    let mut pending = vec![id];
-                    let mut seen: Vec<u32> = Vec::new();
-                    while let Some(id) = pending.pop() {
-                        if seen.contains(&id) {
-                            continue;
-                        }
-                        seen.push(id);
-                        let Some((_, state)) =
-                            snapshot.virtuals.iter().find(|(known, _)| *known == id)
-                        else {
-                            continue;
-                        };
-                        // A table that is real is restored as its lane.
-                        if state.real.is_some() {
-                            continue;
-                        }
-                        for item in state.items() {
-                            match item {
-                                VirtualItem::Value(Operand::Carried(carried), _) => {
-                                    used_by_snapshots[*carried] = true;
+        if !self.virtuals.is_empty() {
+            for snapshot in &self.snapshots {
+                let obs = obs_of(snapshot.root_frame, snapshot.root_resume);
+                let check_unread = snapshot.root_frame == 0 && !self.unread.is_empty();
+                for register in 0..count {
+                    if let Sym::Virtual(id) = sym_of(&snapshot.regs, register)
+                        && !(check_unread && self.unread.contains(&register))
+                        && (register >= guest_registers
+                            || u8::try_from(register).map_or(true, |r| obs.contains(r)))
+                    {
+                        // The table, and the ones it holds that the exit builds.
+                        let mut pending = vec![id];
+                        let mut seen: Vec<u32> = Vec::new();
+                        while let Some(id) = pending.pop() {
+                            if seen.contains(&id) {
+                                continue;
+                            }
+                            seen.push(id);
+                            let Some((_, state)) =
+                                snapshot.virtuals.iter().find(|(known, _)| *known == id)
+                            else {
+                                continue;
+                            };
+                            // A table that is real is restored as its lane.
+                            if state.real.is_some() {
+                                continue;
+                            }
+                            for item in state.items() {
+                                match item {
+                                    VirtualItem::Value(Operand::Carried(carried), _) => {
+                                        used_by_snapshots[*carried] = true;
+                                    }
+                                    VirtualItem::Virtual(inner) => pending.push(*inner),
+                                    _ => {}
                                 }
-                                VirtualItem::Virtual(inner) => pending.push(*inner),
-                                _ => {}
                             }
                         }
                     }
@@ -14433,15 +14429,27 @@ impl Recorder {
         // before.
         let map_register = |register: usize,
                             sym: Sym,
-                            (frame, resume): (u32, usize),
-                            pending: Option<(usize, usize, usize)>,
+                            frame: u32,
+                            obs: crate::bytecode::RegisterSet,
+                            pending_obs: Option<(usize, usize, crate::bytecode::RegisterSet)>,
                             held: Option<(usize, usize)>,
                             values: &[Option<ValueId>],
                             (named, states): (&mut Vec<u32>, &[(u32, VirtualState)])|
          -> Result<RegisterEntry, TraceAbortReason> {
-            let live_at = |pc: usize, register: usize| {
-                held.is_some_and(|(from, to)| (from..to).contains(&register))
-                    || live_in_frame(frame, pc, register) && !pending_dead(pending, frame, register)
+            let observed = |set: crate::bytecode::RegisterSet, register: usize| {
+                register >= guest_registers
+                    || u8::try_from(register).map_or(true, |r| set.contains(r))
+            };
+            let live_at = |register: usize| {
+                held.is_some_and(|(from, to)| (from..to).contains(&register)) || {
+                    let unread =
+                        frame == 0 && !self.unread.is_empty() && self.unread.contains(&register);
+                    !unread
+                        && observed(obs, register)
+                        && !pending_obs.is_some_and(|(base, end, call_obs)| {
+                            (base..end).contains(&register) && !observed(call_obs, register)
+                        })
+                }
             };
             // `named` holds the virtual tables the live registers name,
             // in order of first use: the snapshot's own ids.
@@ -14458,7 +14466,7 @@ impl Recorder {
                         .map(RegisterEntry::Value)
                         .ok_or(TraceAbortReason::Divergence),
                     // A table nothing reads after the exit is not built.
-                    Sym::Virtual(_) if !live_at(resume, register) => {
+                    Sym::Virtual(_) if !live_at(register) => {
                         Ok(RegisterEntry::Const(TraceScalar::Nil))
                     }
                     Sym::Virtual(id) => virtual_entry(id, states, values, named),
@@ -14498,7 +14506,7 @@ impl Recorder {
                     // neither.
                     Sym::Carried
                         if frame == self.root_frame_id()
-                            && observed_in_frame(frame, resume, register)
+                            && observed(obs, register)
                             && self.boxed.is_some_and(|control| {
                                 (self.boxed_key && register == control + 1)
                                     || (self.boxed_value && register == control + 2)
@@ -14518,9 +14526,7 @@ impl Recorder {
                     // it again. The compiler leaves no clear behind dead
                     // temporaries, so without this every temporary of the
                     // iteration would stay a live value up to the exit.
-                    Sym::Op(_) if !live_at(resume, register) => {
-                        Ok(RegisterEntry::Const(TraceScalar::Nil))
-                    }
+                    Sym::Op(_) if !live_at(register) => Ok(RegisterEntry::Const(TraceScalar::Nil)),
                     Sym::Op(index) => values[index as usize]
                         .map(RegisterEntry::Value)
                         .ok_or(TraceAbortReason::Divergence),
@@ -14528,7 +14534,7 @@ impl Recorder {
                     // Dead after the exit: any value does. A register the
                     // trace writes cannot stay `Unchanged`, so it gets a
                     // constant.
-                    Sym::Carried if !used_by_ops[register] && !live_at(resume, register) => {
+                    Sym::Carried if !used_by_ops[register] && !live_at(register) => {
                         Ok(if self.written[register] {
                             RegisterEntry::Const(TraceScalar::Nil)
                         } else {
@@ -14579,13 +14585,17 @@ impl Recorder {
                              values: &[Option<ValueId>],
                              (named, states): (&mut Vec<u32>, &[(u32, VirtualState)])|
          -> Result<Vec<RegisterEntry>, TraceAbortReason> {
+            let obs = obs_of(at.0, at.1);
+            let pending_obs = pending
+                .map(|(call_pc, base, results)| (base, base + results, obs_of(at.0, call_pc)));
             (0..count)
                 .map(|register| {
                     map_register(
                         register,
                         sym_of(regs, register),
-                        at,
-                        pending,
+                        at.0,
+                        obs,
+                        pending_obs,
                         held,
                         values,
                         (&mut *named, states),
@@ -14593,27 +14603,16 @@ impl Recorder {
                 })
                 .collect()
         };
-        // Whether the registers of run `run` are as live at `pc` of `frame`
-        // as at `other`: all that `map_register` reads of a resume point.
-        // Registers past the chunk's and past the 256 a liveness set holds
-        // count as live at every pc.
-        let run_liveness = |frame: u32, pc: usize, run: usize| -> u64 {
-            let sets = if frame == 0 {
-                Some(live_in.as_slice())
+        let run_bits = |words: [u64; 4], run: usize| -> u64 {
+            if run < 32 {
+                (words[run / 8] >> (8 * (run % 8))) & 0xff
             } else {
-                activation_liveness
-                    .iter()
-                    .find(|(known, _)| *known == frame)
-                    .map(|(_, sets)| sets.as_slice())
-            };
-            match sets.and_then(|sets| sets.get(pc)) {
-                Some(set) if run < 32 => (set[run / 8] >> (8 * (run % 8))) & 0xff,
-                _ => 0xff,
+                0xff
             }
         };
-        // The recorded snapshot `snapshot_of` lowered last, and the root
-        // frame's map it made of it.
-        let lowered_last: RefCell<Option<(u32, RegisterMap)>> = RefCell::new(None);
+        // The recorded snapshot `snapshot_of` lowered last, its liveness words,
+        // and the root frame's map it made of it.
+        let lowered_last: RefCell<Option<(u32, [u64; 4], RegisterMap)>> = RefCell::new(None);
         // The recipes of the tables `named` lists, and of the ones those hold.
         let named_recipes = |named: &mut Vec<u32>,
                              values: &[Option<ValueId>],
@@ -14698,25 +14697,30 @@ impl Recorder {
             // every run of a `string.gmatch` loop, whose control entry
             // follows the values lowered so far.
             let at = (recorded.root_frame, recorded.root_resume);
+            let obs = obs_of(at.0, at.1);
+            let obs_words = obs.words();
+            let pending_obs = recorded
+                .pending
+                .map(|(call_pc, base, results)| (base, base + results, obs_of(at.0, call_pc)));
             let last = lowered_last.borrow_mut().take();
-            let before = last.as_ref().and_then(|(index, map)| {
+            let before = last.as_ref().and_then(|(index, prev_words, map)| {
                 let before = &self.snapshots[*index as usize];
                 (map.len() == count
                     && before.root_frame == recorded.root_frame
                     && before.pending == recorded.pending
                     && before.held == recorded.held
                     && self.gmatch_controls.is_empty())
-                .then_some((before, map))
+                .then_some((before, *prev_words, map))
             });
             let root_registers = match before {
-                Some((before, map)) => RegisterMap::made_like(map, |run, entries| {
+                Some((before, prev_words, map)) => RegisterMap::made_like(map, |run, entries| {
                     let first = run * REGISTER_RUN;
                     let registers = first..first + entries.len();
-                    let kept = registers.clone().all(|register| {
-                        let sym = sym_of(&recorded.regs, register);
-                        sym == sym_of(&before.regs, register) && !matches!(sym, Sym::Virtual(_))
-                    }) && run_liveness(at.0, at.1, run)
-                        == run_liveness(before.root_frame, before.root_resume, run);
+                    let kept = run_bits(obs_words, run) == run_bits(prev_words, run)
+                        && registers.clone().all(|register| {
+                            let sym = sym_of(&recorded.regs, register);
+                            sym == sym_of(&before.regs, register) && !matches!(sym, Sym::Virtual(_))
+                        });
                     if kept {
                         return Ok(true);
                     }
@@ -14724,8 +14728,9 @@ impl Recorder {
                         *entry = map_register(
                             register,
                             sym_of(&recorded.regs, register),
-                            at,
-                            recorded.pending,
+                            at.0,
+                            obs,
+                            pending_obs,
                             recorded.held,
                             values,
                             (&mut named, &recorded.virtuals),
@@ -14750,7 +14755,7 @@ impl Recorder {
                 whole.is_ok_and(|whole| root_registers == whole),
                 "the runs snapshot {snapshot} took from the one before differ from its own map"
             );
-            *lowered_last.borrow_mut() = Some((snapshot, root_registers.clone()));
+            *lowered_last.borrow_mut() = Some((snapshot, obs_words, root_registers.clone()));
             // The registers that hold a number of run-time subtype restore
             // from the float and the tag.
             let mut numbers = Vec::new();
@@ -15481,15 +15486,10 @@ impl Recorder {
         // the next iteration restores it before the loop rewrites it. A side
         // that exits resumes the interpreter where it stopped instead.
         let resume = self.root_resume();
-        let header_live = self
-            .liveness
-            .get_or_init(|| observable_registers(&self.chunk))
-            .get(resume);
+        let header_live = self.chunk.observable_registers_at(resume);
         if self.regs.iter().enumerate().any(|(register, sym)| {
             matches!(sym, Sym::Op(index) if self.is_made_table(*index))
-                && u8::try_from(register).map_or(true, |narrow| {
-                    header_live.is_none_or(|set| register_set_contains(set, narrow))
-                })
+                && u8::try_from(register).map_or(true, |narrow| header_live.contains(narrow))
         }) {
             return Err(TraceAbortReason::VirtualEscape);
         }

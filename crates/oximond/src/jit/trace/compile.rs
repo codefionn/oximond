@@ -1783,6 +1783,32 @@ pub fn compile_trace_with(
     compile(ir, tier, None, options)
 }
 
+/// [`compile_trace_with_plan`] for the JIT broker: `ir` was already verified
+/// when recorded or grown, and owning `Arc` handles lets the member cache store
+/// misses without deep-cloning [`TraceIr`] (and skips `plan_tree` on root-only
+/// traces).
+///
+/// # Errors
+///
+/// As [`compile_trace`].
+pub(crate) fn compile_verified_tree_job(
+    ir: Arc<TraceIr>,
+    tier: OptimizationTier,
+    options: TraceCompileOptions,
+    planned: Option<Arc<Vec<TreeMember>>>,
+) -> Result<CompiledTrace, TraceCompileError> {
+    compile_with_input(
+        &ir,
+        Some(Arc::clone(&ir)),
+        true,
+        tier,
+        None,
+        options,
+        None,
+        planned,
+    )
+}
+
 /// [`compile_trace_with`] for a tree `planned` was planned from (`plan_tree`
 /// of `ir`), as the planner's caller has it. `None` plans it here.
 ///
@@ -1795,7 +1821,16 @@ pub fn compile_trace_with_plan(
     options: TraceCompileOptions,
     planned: Option<&[TreeMember]>,
 ) -> Result<CompiledTrace, TraceCompileError> {
-    compile_with_plan(ir, tier, None, options, planned)
+    compile_with_input(
+        ir,
+        None,
+        planned.is_some(),
+        tier,
+        None,
+        options,
+        planned,
+        None,
+    )
 }
 
 /// Like [`compile_trace`], but the guard branch with index `guard` (in the
@@ -1843,59 +1878,91 @@ fn compile(
     forced_guard: Option<(usize, usize)>,
     options: TraceCompileOptions,
 ) -> Result<CompiledTrace, TraceCompileError> {
-    compile_with_plan(ir, tier, forced_guard, options, None)
+    compile_with_input(ir, None, false, tier, forced_guard, options, None, None)
 }
 
-/// [`compile`] with the members `planned` already holds, which the caller
-/// planned from `ir` (`plan_tree`) and verified as it grew. Release builds
-/// then skip the verify and the plan.
-fn compile_with_plan(
+/// [`compile`] with optional pre-planned members and optional owned `Arc`
+/// handles. When `preverified` is true, release builds skip re-verifying `ir`
+/// (debug builds always verify).
+#[allow(clippy::too_many_arguments)]
+fn compile_with_input(
     ir: &TraceIr,
+    ir_arc: Option<Arc<TraceIr>>,
+    preverified: bool,
     tier: OptimizationTier,
     forced_guard: Option<(usize, usize)>,
     options: TraceCompileOptions,
-    planned: Option<&[TreeMember]>,
+    planned_borrowed: Option<&[TreeMember]>,
+    planned_arc: Option<Arc<Vec<TreeMember>>>,
 ) -> Result<CompiledTrace, TraceCompileError> {
     let optimization = alloc_phase::enter(Phase::Optimization);
-    // A tree that comes with its plan was verified as it grew: the root when
-    // it was recorded and installed, each side when it was recorded, and the
-    // tree-wide checks and the fit of every side in `verify_grown_tree`. Debug
-    // builds verify it whole anyway, so the tests keep the full check.
-    if planned.is_none() || cfg!(debug_assertions) {
+    // A tree that comes from the broker or with its plan was verified when
+    // recorded or grown. Debug builds verify it whole anyway, so the tests
+    // keep the full check.
+    if !preverified || cfg!(debug_assertions) {
         ir.verify().map_err(TraceCompileError::Invalid)?;
     }
     let level = match tier {
         OptimizationTier::Baseline => OptimizeLevel::Baseline,
         OptimizationTier::Optimized | OptimizationTier::Peak => OptimizeLevel::Optimized,
     };
-    let owned;
-    let planned: &[TreeMember] = if let Some(planned) = planned {
-        planned
+    let input: super::member_cache::OptimizeInput<'_> = if let Some(plan) = planned_arc {
+        super::member_cache::OptimizeInput::SharedPlan(plan)
+    } else if let Some(slice) = planned_borrowed {
+        super::member_cache::OptimizeInput::Borrowed(slice)
+    } else if ir.sides.is_empty()
+        && let Some(root_arc) = ir_arc
+    {
+        if !root_arc.preheader.is_empty() {
+            return Err(TraceCompileError::Tree(
+                crate::jit_ir::trace::TreeError::NotSource,
+            ));
+        }
+        super::member_cache::OptimizeInput::Root(root_arc)
     } else {
-        owned = plan_tree(ir).map_err(TraceCompileError::Tree)?;
-        // A tree without sides plans as its root alone, unchanged, and the
-        // root was verified just above.
+        let owned = plan_tree(ir).map_err(TraceCompileError::Tree)?;
         if !ir.sides.is_empty() {
             verify_fresh_plan(&owned)?;
         }
-        &owned
+        super::member_cache::OptimizeInput::Owned(owned)
     };
-    // Each trace of the tree is optimized on its own, but all of them see
-    // what the whole tree writes: a side's store reaches the root's loop
-    // through a link, so the root may hoist a read only if no member writes
-    // it. A side trace has no loop, so nothing moves into a preheader there.
-    // A guard a side trace continues stays in the body of its trace.
-    let writes = TreeWrites::of_members(planned.iter().map(|member| &member.ir))
-        .with_continued_guards(planned.iter().filter_map(|member| member.parent));
-    let demoted_bindings = planned.first().map_or(0, |root| root.demoted);
+    let (member_count, demoted_bindings, parents, writes) = match &input {
+        super::member_cache::OptimizeInput::Borrowed(slice) => (
+            slice.len(),
+            slice.first().map_or(0, |root| root.demoted),
+            slice.iter().map(|m| m.parent).collect::<Vec<_>>(),
+            TreeWrites::of_members(slice.iter().map(|member| &member.ir))
+                .with_continued_guards(slice.iter().filter_map(|member| member.parent)),
+        ),
+        super::member_cache::OptimizeInput::Owned(vec) => (
+            vec.len(),
+            vec.first().map_or(0, |root| root.demoted),
+            vec.iter().map(|m| m.parent).collect::<Vec<_>>(),
+            TreeWrites::of_members(vec.iter().map(|member| &member.ir))
+                .with_continued_guards(vec.iter().filter_map(|member| member.parent)),
+        ),
+        super::member_cache::OptimizeInput::Root(root) => (
+            1,
+            0,
+            vec![None],
+            TreeWrites::of_members(std::iter::once(&**root)),
+        ),
+        super::member_cache::OptimizeInput::SharedPlan(plan) => (
+            plan.len(),
+            plan.first().map_or(0, |root| root.demoted),
+            plan.iter().map(|m| m.parent).collect::<Vec<_>>(),
+            TreeWrites::of_members(plan.iter().map(|member| &member.ir))
+                .with_continued_guards(plan.iter().filter_map(|member| member.parent)),
+        ),
+    };
     let mut optimize_stats = OptimizeStats::default();
     let optimized: Vec<Arc<TraceIr>> = crate::jit::icount::around(
         "optimize",
-        planned.len(),
+        member_count,
         || {
-            super::member_cache::optimize_tree(
+            super::member_cache::optimize_tree_input(
                 ir.id,
-                planned,
+                input,
                 level,
                 options.opt_flags,
                 &writes,
@@ -1934,8 +2001,8 @@ fn compile_with_plan(
     let mut included: Vec<bool> = vec![true; optimized.len()];
     let mut attach: Vec<Vec<(usize, usize)>> = vec![Vec::new(); optimized.len()];
     let mut terminal: Vec<Option<usize>> = vec![None; optimized.len()];
-    for (index, member) in planned.iter().enumerate().skip(1) {
-        let Some((parent, origin)) = member.parent else {
+    for (index, parent_info) in parents.iter().enumerate().skip(1) {
+        let Some((parent, origin)) = *parent_info else {
             continue;
         };
         // A loop side continues its parent's terminal exit, which is never
@@ -1951,7 +2018,7 @@ fn compile_with_plan(
             continue;
         }
         let found = included[parent]
-            .then(|| continue_guard(&optimized[parent], origin, member.ir.seed_frames))
+            .then(|| continue_guard(&optimized[parent], origin, optimized[index].seed_frames))
             .flatten();
         match found {
             Some(guard) => attach[parent].push((guard, index)),
@@ -2012,13 +2079,13 @@ fn compile_with_plan(
     let context = PlanContext::of(&lowered[0]);
     let held = held_registers(&refs);
     let held_by_original: Vec<&[u16]> = {
-        let mut by_original: Vec<&[u16]> = vec![&[]; planned.len()];
+        let mut by_original: Vec<&[u16]> = vec![&[]; member_count];
         for (original, held) in originals.iter().zip(&held) {
             by_original[*original] = held;
         }
         by_original
     };
-    let kept = super::member_cache::plans(ir.id, planned.len(), context, &held_by_original);
+    let kept = super::member_cache::plans(ir.id, member_count, context, &held_by_original);
     let mut plans: Vec<Option<Arc<MemberPlan>>> = originals
         .iter()
         .map(|original| kept[*original].clone())
@@ -2707,6 +2774,7 @@ fn held_registers(members: &[&TraceIr]) -> Vec<Box<[u16]>> {
                 *slot = Some(input.value);
             }
         }
+        let mut prev_regs: Option<&crate::jit_ir::trace::RegisterMap> = None;
         for snapshot in &member.snapshots {
             let Some(frame) = snapshot
                 .frames
@@ -2715,16 +2783,27 @@ fn held_registers(members: &[&TraceIr]) -> Vec<Box<[u16]>> {
             else {
                 return none();
             };
-            for (register, entry) in frame.registers.iter().enumerate().take(guest) {
-                let entered = match entry {
-                    RegisterEntry::Unchanged => true,
-                    RegisterEntry::Value(value) => input_of[register] == Some(*value),
-                    _ => false,
-                };
-                if !entered {
-                    held[register] = false;
+            for (first, run) in frame.registers.changed_from(prev_regs) {
+                if first >= guest {
+                    break;
+                }
+                let take = (guest - first).min(run.len());
+                for (offset, entry) in run[..take].iter().enumerate() {
+                    let register = first + offset;
+                    if !held[register] {
+                        continue;
+                    }
+                    let entered = match entry {
+                        RegisterEntry::Unchanged => true,
+                        RegisterEntry::Value(value) => input_of[register] == Some(*value),
+                        _ => false,
+                    };
+                    if !entered {
+                        held[register] = false;
+                    }
                 }
             }
+            prev_regs = Some(&frame.registers);
             for number in &snapshot.numbers {
                 if let Some(held) = usize::try_from(number.register)
                     .ok()
@@ -2832,6 +2911,8 @@ fn plan_member(
             _ => None,
         })
         .collect();
+    let mut counts_scratch: Vec<u16> = vec![0; ir.values.len()];
+    let mut seen_scratch: Vec<ValueId> = Vec::new();
     for (guard, info) in ir.guards.iter().enumerate() {
         let snapshot = &ir.snapshots[info.snapshot.index()];
         let class = match snapshot.phase {
@@ -2855,6 +2936,8 @@ fn plan_member(
             class,
             Some((guard_kinds[guard], info.origin)),
             held,
+            &mut counts_scratch,
+            &mut seen_scratch,
         )?);
     }
     // A self call's activation unwinds through its call's snapshot.
@@ -2871,6 +2954,8 @@ fn plan_member(
             TraceExitClass::Unwind,
             None,
             held,
+            &mut counts_scratch,
+            &mut seen_scratch,
         )?);
         unwinds.push((guard.index(), descriptors.len() - 1));
     }
@@ -2890,6 +2975,8 @@ fn plan_member(
                 TraceExitClass::Poll,
                 None,
                 held,
+                &mut counts_scratch,
+                &mut seen_scratch,
             )?);
             Some(descriptors.len() - 1)
         }
@@ -2904,6 +2991,8 @@ fn plan_member(
                 TraceExitClass::LoopComplete,
                 None,
                 held,
+                &mut counts_scratch,
+                &mut seen_scratch,
             )?);
             Some(descriptors.len() - 1)
         }
@@ -3219,6 +3308,7 @@ fn push_down_small_nodes(nodes: &mut [Vec<Vec<ExitSlot>>]) {
 const LEAST_TAIL_SAVING: usize = 4;
 
 /// Lays out the values `snapshot` needs: one 8-byte slot each, nil excepted.
+#[allow(clippy::too_many_arguments)]
 fn describe(
     ir: &TraceIr,
     member: usize,
@@ -3226,22 +3316,25 @@ fn describe(
     class: TraceExitClass,
     guard: Option<(TraceGuardClass, u32)>,
     held: &[u16],
+    counts: &mut [u16],
+    seen: &mut Vec<ValueId>,
 ) -> Result<ExitDescriptor, TraceCompileError> {
-    let mut values: Vec<ValueId> = Vec::new();
-    snapshot.for_each_value(|value| values.push(value));
-    values.sort_unstable();
-    let kept = kept_by_frame(ir, snapshot, held);
-    let mut slots = Vec::with_capacity(values.len());
+    seen.clear();
+    snapshot.for_each_value(|value| {
+        let slot = &mut counts[value.index()];
+        if *slot == 0 {
+            seen.push(value);
+        }
+        *slot += 1;
+    });
+    subtract_kept_by_frame(ir, snapshot, held, counts);
+    seen.sort_unstable();
+    let mut slots = Vec::with_capacity(seen.len());
     let mut next = 0_u32;
-    let mut at = 0;
-    while at < values.len() {
-        let value = values[at];
-        let mentions = values[at..].partition_point(|other| *other == value);
-        at += mentions;
-        // A value the snapshot names only where the frame keeps it needs no
-        // store: the restore leaves those registers alone.
-        let in_frame = kept.partition_point(|other| *other < value);
-        if kept[in_frame..].partition_point(|other| *other == value) == mentions {
+    for &value in seen.iter() {
+        let count = counts[value.index()];
+        counts[value.index()] = 0;
+        if count == 0 {
             continue;
         }
         let ty = ir
@@ -3268,14 +3361,13 @@ fn describe(
     })
 }
 
-/// The mentions in `snapshot` of `ir` that the frame keeps, sorted: each
-/// register of the root frame in `held` (see [`PlanContext::held`]) that
-/// holds the member's own entry input for it. A register whose number has a
-/// run-time subtype is never one (the restore converts it).
-fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16]) -> Vec<ValueId> {
-    let mut kept = Vec::new();
+/// Subtracts from `counts` the mentions in `snapshot` of `ir` that the frame
+/// keeps: each register of the root frame in `held` (see [`PlanContext::held`])
+/// that holds the member's own entry input for it. A register whose number has
+/// a run-time subtype is never one (the restore converts it).
+fn subtract_kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16], counts: &mut [u16]) {
     let Some(frame) = snapshot.frames.first() else {
-        return kept;
+        return;
     };
     if held.is_empty()
         || !ir
@@ -3283,7 +3375,7 @@ fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16]) -> Vec<ValueId
             .get(frame.frame.index())
             .is_some_and(|info| info.is_root() && info.activation.is_none())
     {
-        return kept;
+        return;
     }
     for &register in held {
         let Some(RegisterEntry::Value(value)) = frame.registers.get(usize::from(register)) else {
@@ -3295,11 +3387,9 @@ fn kept_by_frame(ir: &TraceIr, snapshot: &Snapshot, held: &[u16]) -> Vec<ValueId
                 if ir.entry.inputs.get(index).is_some_and(|input| input.register == register)
         );
         if own_input && snapshot.number_tag(usize::from(register)).is_none() {
-            kept.push(*value);
+            counts[value.index()] = counts[value.index()].saturating_sub(1);
         }
     }
-    kept.sort_unstable();
-    kept
 }
 
 /// Whether `member` has an array set that can reach the VM's store entry: a

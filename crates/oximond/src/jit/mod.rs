@@ -38,7 +38,7 @@ pub use trace::{
     row_stride_of, seal_row,
 };
 pub use trace::{MirCounters, mir_counters};
-pub(crate) use trace::{entry_tag, fill_sealed};
+pub(crate) use trace::{compile_verified_tree_job, entry_tag, fill_sealed};
 
 /// The Cranelift optimization policy used for one compilation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

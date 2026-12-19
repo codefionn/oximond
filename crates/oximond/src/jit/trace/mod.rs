@@ -44,6 +44,7 @@ mod member_cache;
 mod mir;
 mod prepared;
 
+pub(crate) use compile::compile_verified_tree_job;
 pub use compile::{
     AttachError, CompiledSide, CompiledTrace, Extra, ExtraSource, SideContext, TraceCompileError,
     TraceCompileOptions, Writeback, compile_side, compile_side_with_plan, compile_trace,

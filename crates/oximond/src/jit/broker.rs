@@ -18,7 +18,7 @@ use crate::jit_ir::trace::{TraceIr, TreeMember};
 
 use crate::jit::{
     CompiledSide, CompiledTrace, OptimizationTier, SideContext, TraceCompileError,
-    TraceCompileOptions, compile_side_with_plan, compile_trace_with_plan,
+    TraceCompileOptions, compile_side_with_plan, compile_verified_tree_job,
 };
 
 /// Bytes of trace IR the broker accepts while requests are outstanding.
@@ -560,21 +560,14 @@ impl CompilationJob {
         // thread is safe to compile the next request.
         let inject_panic = self.inject_panic;
         let tier = self.tier;
-        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let body_len = ir.body.len();
+        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             assert!(!inject_panic, "injected compile panic");
             let _icount = crate::jit::icount::scope("compile-job");
             crate::jit::icount::around(
                 if is_side { "job side" } else { "job tree" },
-                ir.body.len(),
-                || {
-                    Self::compile_payload(
-                        &ir,
-                        tier,
-                        options,
-                        side,
-                        planned.as_deref().map(Vec::as_slice),
-                    )
-                },
+                body_len,
+                || Self::compile_payload(ir, tier, options, side, planned),
                 |_| "all",
             )
         }));
@@ -582,9 +575,8 @@ impl CompilationJob {
             let message = panic_message(payload.as_ref());
             if crate::jit::debug_env::trace() {
                 eprintln!(
-                    "jit-trace: compile of {} tier={tier:?} body={} panicked, trace rejected: {message}",
+                    "jit-trace: compile of {} tier={tier:?} body={body_len} panicked, trace rejected: {message}",
                     if is_side { "side" } else { "trace" },
-                    ir.body.len(),
                 );
             }
             Err(TraceCompileError::Panicked(message))
@@ -592,14 +584,13 @@ impl CompilationJob {
         if crate::jit::debug_env::trace() && !matches!(result, Err(TraceCompileError::Panicked(_)))
         {
             eprintln!(
-                "jit-trace: compiled {} tier={:?} body={} in {:?} at {:?}",
+                "jit-trace: compiled {} tier={:?} body={body_len} in {:?} at {:?}",
                 if matches!(result, Ok(CompileOutput::Side(_))) {
                     "side"
                 } else {
                     "trace"
                 },
                 self.tier,
-                ir.body.len(),
                 started.elapsed(),
                 started,
             );
@@ -613,18 +604,18 @@ impl CompilationJob {
     }
 
     fn compile_payload(
-        ir: &TraceIr,
+        ir: Arc<TraceIr>,
         tier: OptimizationTier,
         options: TraceCompileOptions,
         side: Option<SideJob>,
-        planned: Option<&[TreeMember]>,
+        planned: Option<Arc<Vec<TreeMember>>>,
     ) -> Result<CompileOutput, TraceCompileError> {
         if side.is_none() {
-            super::compile_dump::write(ir, tier, options, planned);
+            super::compile_dump::write(&ir, tier, options, planned.as_deref().map(Vec::as_slice));
         }
         match side {
             Some(job) => compile_side_with_plan(
-                ir,
+                &ir,
                 &job.detached,
                 &job.apart,
                 job.side,
@@ -635,7 +626,7 @@ impl CompilationJob {
                 job.planned.as_deref().map(Vec::as_slice),
             )
             .map(|side| CompileOutput::Side(Box::new(side))),
-            None => compile_trace_with_plan(ir, tier, options, planned)
+            None => compile_verified_tree_job(ir, tier, options, planned)
                 .map(|tree| CompileOutput::Tree(Box::new(tree))),
         }
     }

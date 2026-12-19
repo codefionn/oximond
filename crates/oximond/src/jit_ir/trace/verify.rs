@@ -328,8 +328,45 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
         define(&mut defined, param.value);
     }
 
-    // Counted once: every snapshot is held to it.
-    let effect_count = ir.effect_count();
+    // Single pass over instructions for root-only traces (the recorder path)
+    // to avoid 5 separate walks for effect_count, hash moves, key deletions,
+    // metatable writes, and resumes.
+    let (effect_count, needs_hash_check, needs_meta_check, needs_resume_check) =
+        if ir.sides.is_empty() {
+            let mut effects = 0u32;
+            let mut hash_or_del = false;
+            let mut writes_meta = false;
+            let mut resumes = false;
+            for (index, instruction) in ir.preheader.iter().chain(&ir.body).enumerate() {
+                // As `TraceIr::effect_count`: the body's effects only.
+                if index >= ir.preheader.len() && instruction.op.committed_effect().is_some() {
+                    effects += 1;
+                }
+                match &instruction.op {
+                    TraceOp::ArraySet { binding, .. } => {
+                        if !ir.set_stays_in_place(*binding) {
+                            hash_or_del = true;
+                        }
+                    }
+                    TraceOp::CallHelper { helper, .. } => {
+                        let fx = helper.effects();
+                        if (fx.moves_hash_storage() && !helper.is_vm_call()) || fx.deletes_keys() {
+                            hash_or_del = true;
+                        }
+                        if fx.contains(HelperEffects::WRITES_METATABLE) {
+                            writes_meta = true;
+                        }
+                        if fx.resumes() {
+                            resumes = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (effects, hash_or_del, writes_meta, resumes)
+        } else {
+            (ir.effect_count(), true, true, true)
+        };
     for (snapshot_index, snapshot) in ir.snapshots.iter().enumerate() {
         let previous = snapshot_index
             .checked_sub(1)
@@ -356,24 +393,36 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
     verify_fields(ir)?;
     verify_sides(ir)?;
     verify_function(ir)?;
-    if (ir.moves_hash_storage_outside_vm_calls() || ir.deletes_keys())
+    if needs_hash_check
+        && (ir.sides.is_empty() || ir.moves_hash_storage_outside_vm_calls() || ir.deletes_keys())
         && let Some(detail) = ir.storage_a_set_would_move()
     {
         return Err(TraceVerifyError::InvalidEntry { index: 0, detail });
     }
-    if let Some(detail) = ir.stale_metatable_fact() {
+    if needs_meta_check && let Some(detail) = ir.stale_metatable_fact() {
         return Err(TraceVerifyError::InvalidEntry { index: 0, detail });
     }
-    if let Some(detail) = ir.resume_conflict() {
+    if needs_resume_check && let Some(detail) = ir.resume_conflict() {
         return Err(TraceVerifyError::InvalidEntry { index: 0, detail });
     }
     let entry_state = entry_state_snapshots(ir)?;
     // Sorted once: every register of every snapshot looks itself up.
     let mut written = ir.written_registers.clone();
     written.sort_unstable();
+    let has_untyped = ir
+        .entry
+        .inputs
+        .iter()
+        .any(|input| input.ty == TraceType::Any);
+    let mut prev_unchanged: Option<&Snapshot> = None;
     for snapshot in &ir.snapshots {
-        if !entry_state[snapshot.id.index()] {
-            verify_unchanged_entries(ir, &written, snapshot)?;
+        if !entry_state
+            .get(snapshot.id.index())
+            .copied()
+            .unwrap_or(false)
+        {
+            verify_unchanged_entries(ir, &written, has_untyped, snapshot, prev_unchanged)?;
+            prev_unchanged = Some(snapshot);
         }
     }
 
@@ -544,7 +593,12 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
             if !located {
                 return Err(TraceVerifyError::GuardLocation { instruction: index });
             }
-            if in_preheader && !entry_state[snapshot.id.index()] {
+            if in_preheader
+                && !entry_state
+                    .get(snapshot.id.index())
+                    .copied()
+                    .unwrap_or(false)
+            {
                 return Err(invalid("preheader guard needs an entry-state snapshot"));
             }
             if steps && replays_committed_effect(ir, before_end, snapshot) {
@@ -867,7 +921,9 @@ pub fn verify_grown_tree(ir: &TraceIr, added: usize) -> Result<(), TraceVerifyEr
     verify_external(ir, root)?;
     verify_cell_aliases(ir, root)?;
     // The recorder verified the side it adds when it finished the side, so
-    // release builds check its IR only in debug builds.
+    // release builds check its IR only in debug builds. Every side's fit is
+    // checked again: growing the tree's pinned closures for the new side can
+    // leave an earlier side's prefix behind.
     for index in 0..ir.sides.len() {
         verify_side_fit(ir, index, cfg!(debug_assertions) && index == added)?;
     }
@@ -1362,12 +1418,18 @@ fn belongs_to_step(
 /// even for a register the trace writes later. A snapshot a body guard, the poll or the terminator also uses is
 /// held to the ordinary rules.
 fn entry_state_snapshots(ir: &TraceIr) -> Result<Vec<bool>, TraceVerifyError> {
-    let mut marked = vec![false; ir.snapshots.len()];
+    if ir.preheader.is_empty() {
+        return Ok(Vec::new());
+    }
     let preheader_guards = ir
         .preheader
         .iter()
         .filter(|instruction| instruction.op.guard().is_some())
         .count();
+    if preheader_guards == 0 {
+        return Ok(Vec::new());
+    }
+    let mut marked = vec![false; ir.snapshots.len()];
     for info in ir.guards.iter().take(preheader_guards) {
         if let Some(slot) = marked.get_mut(info.snapshot.index()) {
             *slot = true;
@@ -1484,10 +1546,18 @@ fn entry_state_snapshots(ir: &TraceIr) -> Result<Vec<bool>, TraceVerifyError> {
 fn verify_unchanged_entries(
     ir: &TraceIr,
     written: &[(FrameId, u16)],
+    has_untyped: bool,
     snapshot: &Snapshot,
+    previous: Option<&Snapshot>,
 ) -> Result<(), TraceVerifyError> {
     let guest = usize::from(ir.frames[0].register_count).saturating_sub(ir.external.len());
-    for frame in &snapshot.frames {
+    for (position, frame) in snapshot.frames.iter().enumerate() {
+        let prev_frame = previous
+            .and_then(|prev| prev.frames.get(position))
+            .filter(|prev| prev.frame == frame.frame);
+        if prev_frame.is_some_and(|prev| frame.registers.is(&prev.registers)) {
+            continue;
+        }
         // A later activation of the root frame shares the root's window: the
         // trace writes it under the root frame's id.
         let activation = ir
@@ -1505,7 +1575,8 @@ fn verify_unchanged_entries(
             .take_while(|(frame, _)| *frame == window);
         let mut in_window = in_window.map(|(_, register)| *register).peekable();
         let untyped = |register16: u16| {
-            window == FrameId(0)
+            has_untyped
+                && window == FrameId(0)
                 && ir
                     .entry
                     .inputs
@@ -1516,8 +1587,16 @@ fn verify_unchanged_entries(
             // The root frame's own registers: the only fault is a written
             // one kept `Unchanged`, so only the written registers are
             // looked at, not every register of every snapshot.
+            let prev_regs = prev_frame.map(|prev| &prev.registers);
             for register16 in in_window {
                 let register = usize::from(register16);
+                if prev_regs.is_some_and(|prev| {
+                    frame
+                        .registers
+                        .shares_run(prev, register / super::register_map::RUN)
+                }) {
+                    continue;
+                }
                 if matches!(
                     frame.registers.get(register),
                     Some(RegisterEntry::Unchanged)
@@ -1532,51 +1611,64 @@ fn verify_unchanged_entries(
             }
             continue;
         }
-        for (register, entry) in frame.registers.iter().enumerate() {
-            if !matches!(entry, RegisterEntry::Unchanged) {
+        let prev_regs = prev_frame.map(|prev| &prev.registers);
+        if frame.frame.index() != 0 && !activation {
+            // The frame that called the root frame is the interpreter's
+            // own: a register the trace never wrote is as it holds it.
+            if ir
+                .frames
+                .get(frame.frame.index())
+                .and_then(|info| info.inlined)
+                .is_some_and(|call| matches!(call.entry, super::ir::Entry::Caller { .. }))
+            {
                 continue;
             }
-            if frame.frame.index() != 0 && !activation {
-                // The frame that called the root frame is the interpreter's
-                // own: a register the trace never wrote is as it holds it.
-                if ir
-                    .frames
-                    .get(frame.frame.index())
-                    .and_then(|info| info.inlined)
-                    .is_some_and(|call| matches!(call.entry, super::ir::Entry::Caller { .. }))
+            // Inlined frames do not exist in the interpreter during a
+            // trace, so there is no register to keep. Shared runs with the
+            // previous verified snapshot already passed this check.
+            for (_, run) in frame.registers.changed_from(prev_regs) {
+                if run
+                    .iter()
+                    .any(|entry| matches!(entry, RegisterEntry::Unchanged))
                 {
+                    return Err(TraceVerifyError::InvalidSnapshot {
+                        snapshot: snapshot.id.index(),
+                        detail: "Unchanged is only meaningful in the root frame",
+                    });
+                }
+            }
+            continue;
+        }
+        for (first_reg, run) in frame.registers.changed_from(prev_regs) {
+            for (offset, entry) in run.iter().enumerate() {
+                if !matches!(entry, RegisterEntry::Unchanged) {
                     continue;
                 }
-                // Inlined frames do not exist in the interpreter during a
-                // trace, so there is no register to keep.
-                return Err(TraceVerifyError::InvalidSnapshot {
-                    snapshot: snapshot.id.index(),
-                    detail: "Unchanged is only meaningful in the root frame",
-                });
-            }
-            if activation && register < guest {
-                // The activation's registers are a fresh call's, not the
-                // ones the interpreter held at entry.
-                return Err(TraceVerifyError::InvalidSnapshot {
-                    snapshot: snapshot.id.index(),
-                    detail: "Unchanged names a register of a replaced root activation",
-                });
-            }
-            let Ok(register16) = u16::try_from(register) else {
-                continue;
-            };
-            while in_window.next_if(|written| *written < register16).is_some() {}
-            // An entry input of type `Any` that a side writes (see
-            // `Recorder::with_lazy`) is the run's until the write: the frame
-            // holds it, with what a link stored in its slot written back when
-            // the run leaves. The recorder names the written value from the
-            // write on. The inputs are scanned only for a written register.
-            if in_window.peek() == Some(&register16) && !untyped(register16) {
-                return Err(TraceVerifyError::UnchangedWritten {
-                    snapshot: snapshot.id.index(),
-                    frame: frame.frame,
-                    register,
-                });
+                let register = first_reg + offset;
+                if activation && register < guest {
+                    // The activation's registers are a fresh call's, not the
+                    // ones the interpreter held at entry.
+                    return Err(TraceVerifyError::InvalidSnapshot {
+                        snapshot: snapshot.id.index(),
+                        detail: "Unchanged names a register of a replaced root activation",
+                    });
+                }
+                let Ok(register16) = u16::try_from(register) else {
+                    continue;
+                };
+                while in_window.next_if(|written| *written < register16).is_some() {}
+                // An entry input of type `Any` that a side writes (see
+                // `Recorder::with_lazy`) is the run's until the write: the frame
+                // holds it, with what a link stored in its slot written back when
+                // the run leaves. The recorder names the written value from the
+                // write on. The inputs are scanned only for a written register.
+                if in_window.peek() == Some(&register16) && !untyped(register16) {
+                    return Err(TraceVerifyError::UnchangedWritten {
+                        snapshot: snapshot.id.index(),
+                        frame: frame.frame,
+                        register,
+                    });
+                }
             }
         }
     }
@@ -3517,6 +3609,9 @@ fn snapshot_values(
 /// and leave through its own `Before` snapshot: nothing it did is visible
 /// then.
 fn verify_borrows(ir: &TraceIr) -> Result<(), TraceVerifyError> {
+    if !ir.values.iter().any(|info| info.ty.is_borrowed()) {
+        return Ok(());
+    }
     let flat: Vec<&TraceInstruction> = ir.preheader.iter().chain(&ir.body).collect();
     let end = flat.len();
     // The flat position of each borrow's definition and its last use.
