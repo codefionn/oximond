@@ -4868,16 +4868,27 @@ impl ExitRestores {
                     self.check_late(compiled, descriptor, register_count, externals, shared);
                 debug_assert_eq!(
                     plans.is_some(),
-                    self.build_one(compiled, descriptor, register_count, externals, &mut scratch)
-                        .is_some(),
+                    self.build_one(
+                        compiled,
+                        descriptor,
+                        register_count,
+                        externals,
+                        &mut scratch
+                    )
+                    .is_some(),
                     "the check of exit {exit} and its restore plan disagree"
                 );
                 plans?;
                 checked = Some((descriptor.member, snapshot));
                 continue;
             }
-            let mut plan =
-                self.build_one(compiled, descriptor, register_count, externals, &mut scratch)?;
+            let mut plan = self.build_one(
+                compiled,
+                descriptor,
+                register_count,
+                externals,
+                &mut scratch,
+            )?;
             if descriptor.class == TraceExitClass::Unwind {
                 plan_one_unwind(compiled, descriptor, &mut plan, chunk)?;
             }
@@ -4936,9 +4947,7 @@ impl ExitRestores {
                 .ok()
                 .map(|index| &descriptor.slots[index])
         };
-        let own_input = |register: usize, entry: &RegisterEntry| {
-            matches!(entry, RegisterEntry::Value(value) if own.holds(register, *value))
-        };
+        let own_input = |register: usize, entry: &RegisterEntry| matches!(entry, RegisterEntry::Value(value) if own.holds(register, *value));
         // `action` of `new_skipping` gives one: there is no recipe a
         // `Virtual` or a `Slice` could name.
         let acts = |entry: &RegisterEntry| match entry {
@@ -5216,13 +5225,16 @@ impl ExitRestores {
         let descriptor = &compiled.exits()[exit];
         let mut scratch = RestoreScratch::default();
         let plan = self
-            .build_one(compiled, descriptor, register_count, externals, &mut scratch)
+            .build_one(
+                compiled,
+                descriptor,
+                register_count,
+                externals,
+                &mut scratch,
+            )
             .expect("a verified compiled trace exit builds a restore plan");
         let _ = self.slots[exit].set(Box::new(plan));
-        self.slots[exit]
-            .get()
-            .expect("just initialized")
-            .as_ref()
+        self.slots[exit].get().expect("just initialized").as_ref()
     }
 
     fn build_one(
@@ -7308,7 +7320,12 @@ impl TracePolicy {
         let trace = self.cache.get(index).expect("installed");
         trace
             .restores
-            .get_or_init(exit, &trace.compiled, trace.register_count, &trace.externals)
+            .get_or_init(
+                exit,
+                &trace.compiled,
+                trace.register_count,
+                &trace.externals,
+            )
             .upvalues
             .iter()
             .filter_map(|(cell, action)| {

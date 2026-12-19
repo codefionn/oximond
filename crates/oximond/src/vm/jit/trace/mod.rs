@@ -4515,9 +4515,7 @@ impl TracePolicy {
         let Some(site) = self.sites.site_mut(&chunk, header) else {
             return false;
         };
-        if site.head.is_some()
-            || site.restarts >= MAX_RECORDING_RESTARTS
-            || site.unroll_overflowed
+        if site.head.is_some() || site.restarts >= MAX_RECORDING_RESTARTS || site.unroll_overflowed
         {
             return false;
         }
@@ -6277,7 +6275,9 @@ impl TracePolicy {
         let count = usize::from(chunk.register_count);
         let set = chunk.observable_registers_at(pc);
         (0..count)
-            .filter(|register| u8::try_from(*register).map_or(true, |register| set.contains(register)))
+            .filter(|register| {
+                u8::try_from(*register).map_or(true, |register| set.contains(register))
+            })
             .filter_map(|register| u16::try_from(register).ok())
             .collect()
     }

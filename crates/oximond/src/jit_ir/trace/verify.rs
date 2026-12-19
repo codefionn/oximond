@@ -394,31 +394,33 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
     verify_sides(ir)?;
     verify_function(ir)?;
     if needs_hash_check
-        && (ir.sides.is_empty()
-            || ir.moves_hash_storage_outside_vm_calls()
-            || ir.deletes_keys())
+        && (ir.sides.is_empty() || ir.moves_hash_storage_outside_vm_calls() || ir.deletes_keys())
         && let Some(detail) = ir.storage_a_set_would_move()
     {
         return Err(TraceVerifyError::InvalidEntry { index: 0, detail });
     }
-    if needs_meta_check
-        && let Some(detail) = ir.stale_metatable_fact()
-    {
+    if needs_meta_check && let Some(detail) = ir.stale_metatable_fact() {
         return Err(TraceVerifyError::InvalidEntry { index: 0, detail });
     }
-    if needs_resume_check
-        && let Some(detail) = ir.resume_conflict()
-    {
+    if needs_resume_check && let Some(detail) = ir.resume_conflict() {
         return Err(TraceVerifyError::InvalidEntry { index: 0, detail });
     }
     let entry_state = entry_state_snapshots(ir)?;
     // Sorted once: every register of every snapshot looks itself up.
     let mut written = ir.written_registers.clone();
     written.sort_unstable();
-    let has_untyped = ir.entry.inputs.iter().any(|input| input.ty == TraceType::Any);
+    let has_untyped = ir
+        .entry
+        .inputs
+        .iter()
+        .any(|input| input.ty == TraceType::Any);
     let mut prev_unchanged: Option<&Snapshot> = None;
     for snapshot in &ir.snapshots {
-        if !entry_state.get(snapshot.id.index()).copied().unwrap_or(false) {
+        if !entry_state
+            .get(snapshot.id.index())
+            .copied()
+            .unwrap_or(false)
+        {
             verify_unchanged_entries(ir, &written, has_untyped, snapshot, prev_unchanged)?;
             prev_unchanged = Some(snapshot);
         }
@@ -591,7 +593,12 @@ fn verify_with(ir: &TraceIr, steps: bool) -> Result<(), TraceVerifyError> {
             if !located {
                 return Err(TraceVerifyError::GuardLocation { instruction: index });
             }
-            if in_preheader && !entry_state.get(snapshot.id.index()).copied().unwrap_or(false) {
+            if in_preheader
+                && !entry_state
+                    .get(snapshot.id.index())
+                    .copied()
+                    .unwrap_or(false)
+            {
                 return Err(invalid("preheader guard needs an entry-state snapshot"));
             }
             if steps && replays_committed_effect(ir, before_end, snapshot) {
@@ -1583,9 +1590,11 @@ fn verify_unchanged_entries(
             let prev_regs = prev_frame.map(|prev| &prev.registers);
             for register16 in in_window {
                 let register = usize::from(register16);
-                if prev_regs
-                    .is_some_and(|prev| frame.registers.shares_run(prev, register / super::register_map::RUN))
-                {
+                if prev_regs.is_some_and(|prev| {
+                    frame
+                        .registers
+                        .shares_run(prev, register / super::register_map::RUN)
+                }) {
                     continue;
                 }
                 if matches!(
@@ -1618,7 +1627,10 @@ fn verify_unchanged_entries(
             // trace, so there is no register to keep. Shared runs with the
             // previous verified snapshot already passed this check.
             for (_, run) in frame.registers.changed_from(prev_regs) {
-                if run.iter().any(|entry| matches!(entry, RegisterEntry::Unchanged)) {
+                if run
+                    .iter()
+                    .any(|entry| matches!(entry, RegisterEntry::Unchanged))
+                {
                     return Err(TraceVerifyError::InvalidSnapshot {
                         snapshot: snapshot.id.index(),
                         detail: "Unchanged is only meaningful in the root frame",

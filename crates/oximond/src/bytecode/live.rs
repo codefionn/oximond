@@ -586,12 +586,9 @@ impl Chunk {
     #[must_use]
     pub fn observable_registers_at(&self, pc: usize) -> RegisterSet {
         let analysis = self.live.slot().get_or_init(|| Arc::new(analyze(self)));
-        analysis
-            .index
-            .get(pc)
-            .map_or(RegisterSet::ALL, |index| {
-                analysis.sets[*index as usize].union(analysis.captured)
-            })
+        analysis.index.get(pc).map_or(RegisterSet::ALL, |index| {
+            analysis.sets[*index as usize].union(analysis.captured)
+        })
     }
 
     /// The registers the instruction at `pc` reads, by its register effects

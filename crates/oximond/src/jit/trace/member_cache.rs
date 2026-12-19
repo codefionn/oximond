@@ -83,9 +83,7 @@ pub(super) fn optimize_tree_input(
     writes: &TreeWrites,
     total: &mut OptimizeStats,
 ) -> Vec<Arc<TraceIr>> {
-    CACHE.with_borrow_mut(|cache| {
-        cache.optimize_tree_input(id, input, level, flags, writes, total)
-    })
+    CACHE.with_borrow_mut(|cache| cache.optimize_tree_input(id, input, level, flags, writes, total))
 }
 
 /// The exit plans in `context` that the members of tree `id`, which
@@ -260,10 +258,7 @@ impl OptimizedMember {
     fn adapt_to_prefix(&mut self, new_source: CachedSource) {
         let source = new_source.as_ir();
         let adapted = adapt_optimized(&self.optimized, source);
-        let plan_weight = self
-            .plan
-            .as_ref()
-            .map_or(0, |(_, _, plan)| plan.weight());
+        let plan_weight = self.plan.as_ref().map_or(0, |(_, _, plan)| plan.weight());
         self.weight = weight(source) + weight(&adapted) + plan_weight;
         self.source = new_source;
         self.optimized = Arc::new(adapted);
@@ -338,7 +333,8 @@ fn can_adapt_prefix(cached: &TraceIr, source: &TraceIr) -> bool {
     let (Some(cached_root), Some(source_root)) = (frames.first(), source.frames.first()) else {
         return false;
     };
-    if usize::from(source_root.register_count) != usize::from(cached_root.register_count) + added_ext
+    if usize::from(source_root.register_count)
+        != usize::from(cached_root.register_count) + added_ext
         || cached_root.code_len != source_root.code_len
         || cached_root.inlined != source_root.inlined
         || cached_root.activation != source_root.activation
@@ -416,11 +412,10 @@ fn adapt_optimized(optimized: &TraceIr, source: &TraceIr) -> TraceIr {
         let mut previous: Option<RegisterMap> = None;
         for snapshot in &mut out.snapshots {
             if let Some(frame) = snapshot.frames.first_mut() {
-                frame.registers = frame.registers.resized(
-                    len,
-                    RegisterEntry::Unchanged,
-                    previous.as_ref(),
-                );
+                frame.registers =
+                    frame
+                        .registers
+                        .resized(len, RegisterEntry::Unchanged, previous.as_ref());
                 previous = Some(frame.registers.clone());
             }
         }
@@ -502,59 +497,58 @@ impl OptimizedMembers {
         let mut kept = Vec::with_capacity(count);
         let mut optimized = Vec::with_capacity(count);
 
-        let mut process_member = |index: usize,
-                                  source_ir: &TraceIr,
-                                  into_cached: &mut dyn FnMut() -> CachedSource| {
-            let writes_m = writes.for_member(index);
-            let read = writes_m.read_by(source_ir);
-            let entry = if let Some(position) = previous
-                .iter()
-                .position(|known| known.matches_exact(source_ir, level, flags, &read))
-            {
-                self.hits += 1;
-                let entry = previous.swap_remove(position);
-                // Debug builds, the tests among them, check every reuse
-                // against what the optimizer makes now.
-                debug_assert!(
-                    optimize_tree_member(source_ir, level, flags, &writes_m)
-                        == ((*entry.optimized).clone(), entry.stats),
-                    "the cached optimization of member {index} of tree {id:?} differs from a \
+        let mut process_member =
+            |index: usize, source_ir: &TraceIr, into_cached: &mut dyn FnMut() -> CachedSource| {
+                let writes_m = writes.for_member(index);
+                let read = writes_m.read_by(source_ir);
+                let entry = if let Some(position) = previous
+                    .iter()
+                    .position(|known| known.matches_exact(source_ir, level, flags, &read))
+                {
+                    self.hits += 1;
+                    let entry = previous.swap_remove(position);
+                    // Debug builds, the tests among them, check every reuse
+                    // against what the optimizer makes now.
+                    debug_assert!(
+                        optimize_tree_member(source_ir, level, flags, &writes_m)
+                            == ((*entry.optimized).clone(), entry.stats),
+                        "the cached optimization of member {index} of tree {id:?} differs from a \
                      fresh one",
-                );
-                entry
-            } else if let Some(position) = previous
-                .iter()
-                .position(|known| known.matches_prefix_growth(source_ir, level, flags, &read))
-            {
-                self.hits += 1;
-                let mut entry = previous.swap_remove(position);
-                entry.adapt_to_prefix(into_cached());
-                debug_assert!(
-                    optimize_tree_member(source_ir, level, flags, &writes_m)
-                        == ((*entry.optimized).clone(), entry.stats),
-                    "the prefix-adapted optimization of member {index} of tree {id:?} differs \
+                    );
+                    entry
+                } else if let Some(position) = previous
+                    .iter()
+                    .position(|known| known.matches_prefix_growth(source_ir, level, flags, &read))
+                {
+                    self.hits += 1;
+                    let mut entry = previous.swap_remove(position);
+                    entry.adapt_to_prefix(into_cached());
+                    debug_assert!(
+                        optimize_tree_member(source_ir, level, flags, &writes_m)
+                            == ((*entry.optimized).clone(), entry.stats),
+                        "the prefix-adapted optimization of member {index} of tree {id:?} differs \
                      from a fresh one",
-                );
-                entry
-            } else {
-                self.misses += 1;
-                let (ir, stats) = optimize_tree_member(source_ir, level, flags, &writes_m);
-                let w = weight(source_ir) + weight(&ir);
-                OptimizedMember {
-                    level,
-                    flags,
-                    writes: read,
-                    weight: w,
-                    source: into_cached(),
-                    optimized: Arc::new(ir),
-                    stats,
-                    plan: None,
-                }
+                    );
+                    entry
+                } else {
+                    self.misses += 1;
+                    let (ir, stats) = optimize_tree_member(source_ir, level, flags, &writes_m);
+                    let w = weight(source_ir) + weight(&ir);
+                    OptimizedMember {
+                        level,
+                        flags,
+                        writes: read,
+                        weight: w,
+                        source: into_cached(),
+                        optimized: Arc::new(ir),
+                        stats,
+                        plan: None,
+                    }
+                };
+                total.accumulate(entry.stats);
+                optimized.push(Arc::clone(&entry.optimized));
+                kept.push(entry);
             };
-            total.accumulate(entry.stats);
-            optimized.push(Arc::clone(&entry.optimized));
-            kept.push(entry);
-        };
 
         match input {
             OptimizeInput::Borrowed(slice) => {

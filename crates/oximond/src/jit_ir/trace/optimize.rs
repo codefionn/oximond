@@ -698,25 +698,26 @@ fn optimize_pipeline(
             has_concat_len,
             has_slices,
             &mut |name, pass| {
-            let mut local = OptimizeStats::default();
-            let mut draft = Draft::new(&current);
-            pass(&mut draft, &mut local);
-            // A pass that counted nothing leaves the trace as it was.
-            let next = if local.total() == 0 {
-                Draft::new(&current).finish()
-            } else {
-                draft.finish()
-            };
-            if cfg!(debug_assertions)
-                && let Err(error) = next.verify_optimized()
-            {
-                panic!("optimizer pass {name} produced an invalid trace: {error}\n{next:#?}");
-            }
-            current = next;
-            let changes = local.total();
-            stats.accumulate(local);
-            changes
-        });
+                let mut local = OptimizeStats::default();
+                let mut draft = Draft::new(&current);
+                pass(&mut draft, &mut local);
+                // A pass that counted nothing leaves the trace as it was.
+                let next = if local.total() == 0 {
+                    Draft::new(&current).finish()
+                } else {
+                    draft.finish()
+                };
+                if cfg!(debug_assertions)
+                    && let Err(error) = next.verify_optimized()
+                {
+                    panic!("optimizer pass {name} produced an invalid trace: {error}\n{next:#?}");
+                }
+                current = next;
+                let changes = local.total();
+                stats.accumulate(local);
+                changes
+            },
+        );
         current
     } else {
         let mut draft = icount("draft", || Draft::new(ir));
@@ -727,12 +728,13 @@ fn optimize_pipeline(
             has_concat_len,
             has_slices,
             &mut |name, pass| {
-            let mut local = OptimizeStats::default();
-            icount(name, || pass(&mut draft, &mut local));
-            let changes = local.total();
-            stats.accumulate(local);
-            changes
-        });
+                let mut local = OptimizeStats::default();
+                icount(name, || pass(&mut draft, &mut local));
+                let changes = local.total();
+                stats.accumulate(local);
+                changes
+            },
+        );
         icount("finish", || draft.finish())
     };
     if icount("verify", || current.verify_optimized()).is_err() {
@@ -1281,12 +1283,11 @@ impl<'a> Draft<'a> {
             .map(|index| {
                 let old_id = ValueId(u32::try_from(index).expect("value count fits u32"));
                 let value = resolve(repl, old_id);
-                let mapped = match self.consts[value.index()]
-                    .filter(|scalar| !scalar.ty().is_opaque())
-                {
-                    Some(scalar) => Some(RegisterEntry::Const(scalar)),
-                    None => ids[value.index()].map(RegisterEntry::Value),
-                };
+                let mapped =
+                    match self.consts[value.index()].filter(|scalar| !scalar.ty().is_opaque()) {
+                        Some(scalar) => Some(RegisterEntry::Const(scalar)),
+                        None => ids[value.index()].map(RegisterEntry::Value),
+                    };
                 if let Some(entry) = mapped
                     && entry != RegisterEntry::Value(old_id)
                 {

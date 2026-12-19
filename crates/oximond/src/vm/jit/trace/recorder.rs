@@ -657,6 +657,7 @@ use super::nest::{self, LoopSpan};
 use super::stats::TraceAbortReason;
 use crate::bytecode::{Chunk, Constant, Instruction, OpCode, UpvalueSource};
 use crate::compat::{CompatibilityProfile, FloatArith, FloatModulo};
+use crate::jit_ir::Comparison;
 use crate::jit_ir::trace::{
     ArithmeticOp, BindingKind, BoxedSteps, CellAlias, CellSource, Entry, ExternalSlot, FrameId,
     FunctionTrace, HelperEffects, HelperId, HelperType, HostFunction, InlinedFrame, LoopParamInit,
@@ -673,7 +674,6 @@ use crate::jit_ir::trace::{
     loop_types_are_stable, pinned_builtin_identity, pinned_builtin_kind, pinned_native_identity,
     pinned_native_index,
 };
-use crate::jit_ir::Comparison;
 use crate::stdlib::substring_range;
 use crate::vm::arith::{
     call_metamethod_key, integer_to_number, numeric_scalar_result, register_form,
@@ -699,13 +699,13 @@ mod linked;
 mod number;
 mod select;
 mod slot_facts;
-use inline_caught::CaughtCheck;
-use inline_protected::ProtectedTarget;
-pub(crate) use linked::{CallerSeed, NO_CLOSURE};
 use crate::runtime::{
     BuiltinFunction, CellHandle, ClosureHandle, DirectNativeKind, NativeFunctionHandle, Runtime,
     TableHandle, ThreadHandle, Value,
 };
+use inline_caught::CaughtCheck;
+use inline_protected::ProtectedTarget;
+pub(crate) use linked::{CallerSeed, NO_CLOSURE};
 use std::sync::Arc;
 
 /// The guest instructions a call through the VM counts for, when the policy
@@ -13977,10 +13977,9 @@ impl Recorder {
         };
         let live_at = |pc: usize, register: usize| live_in_frame(0, pc, register);
         let obs_of = |frame: u32, pc: usize| -> crate::bytecode::RegisterSet {
-            frame_chunk(frame)
-                .map_or(crate::bytecode::RegisterSet::ALL, |chunk| {
-                    chunk.observable_registers_at(pc)
-                })
+            frame_chunk(frame).map_or(crate::bytecode::RegisterSet::ALL, |chunk| {
+                chunk.observable_registers_at(pc)
+            })
         };
         let mut used_by_snapshots = vec![false; count];
         for snapshot in &self.snapshots {
@@ -14003,8 +14002,7 @@ impl Recorder {
                             let unread = check_unread && self.unread.contains(&register);
                             let live = !unread
                                 && (register >= guest_registers
-                                    || u8::try_from(register)
-                                        .map_or(true, |r| obs.contains(r)));
+                                    || u8::try_from(register).map_or(true, |r| obs.contains(r)));
                             live && !pending_obs.is_some_and(|(base, end, call_obs)| {
                                 (base..end).contains(&register)
                                     && (unread
@@ -14443,15 +14441,15 @@ impl Recorder {
                     || u8::try_from(register).map_or(true, |r| set.contains(r))
             };
             let live_at = |register: usize| {
-                held.is_some_and(|(from, to)| (from..to).contains(&register))
-                    || {
-                        let unread = frame == 0 && !self.unread.is_empty() && self.unread.contains(&register);
-                        !unread
-                            && observed(obs, register)
-                            && !pending_obs.is_some_and(|(base, end, call_obs)| {
-                                (base..end).contains(&register) && !observed(call_obs, register)
-                            })
-                    }
+                held.is_some_and(|(from, to)| (from..to).contains(&register)) || {
+                    let unread =
+                        frame == 0 && !self.unread.is_empty() && self.unread.contains(&register);
+                    !unread
+                        && observed(obs, register)
+                        && !pending_obs.is_some_and(|(base, end, call_obs)| {
+                            (base..end).contains(&register) && !observed(call_obs, register)
+                        })
+                }
             };
             // `named` holds the virtual tables the live registers name,
             // in order of first use: the snapshot's own ids.
@@ -14528,9 +14526,7 @@ impl Recorder {
                     // it again. The compiler leaves no clear behind dead
                     // temporaries, so without this every temporary of the
                     // iteration would stay a live value up to the exit.
-                    Sym::Op(_) if !live_at(register) => {
-                        Ok(RegisterEntry::Const(TraceScalar::Nil))
-                    }
+                    Sym::Op(_) if !live_at(register) => Ok(RegisterEntry::Const(TraceScalar::Nil)),
                     Sym::Op(index) => values[index as usize]
                         .map(RegisterEntry::Value)
                         .ok_or(TraceAbortReason::Divergence),
@@ -14590,9 +14586,8 @@ impl Recorder {
                              (named, states): (&mut Vec<u32>, &[(u32, VirtualState)])|
          -> Result<Vec<RegisterEntry>, TraceAbortReason> {
             let obs = obs_of(at.0, at.1);
-            let pending_obs = pending.map(|(call_pc, base, results)| {
-                (base, base + results, obs_of(at.0, call_pc))
-            });
+            let pending_obs = pending
+                .map(|(call_pc, base, results)| (base, base + results, obs_of(at.0, call_pc)));
             (0..count)
                 .map(|register| {
                     map_register(
@@ -14704,9 +14699,9 @@ impl Recorder {
             let at = (recorded.root_frame, recorded.root_resume);
             let obs = obs_of(at.0, at.1);
             let obs_words = obs.words();
-            let pending_obs = recorded.pending.map(|(call_pc, base, results)| {
-                (base, base + results, obs_of(at.0, call_pc))
-            });
+            let pending_obs = recorded
+                .pending
+                .map(|(call_pc, base, results)| (base, base + results, obs_of(at.0, call_pc)));
             let last = lowered_last.borrow_mut().take();
             let before = last.as_ref().and_then(|(index, prev_words, map)| {
                 let before = &self.snapshots[*index as usize];
@@ -14724,8 +14719,7 @@ impl Recorder {
                     let kept = run_bits(obs_words, run) == run_bits(prev_words, run)
                         && registers.clone().all(|register| {
                             let sym = sym_of(&recorded.regs, register);
-                            sym == sym_of(&before.regs, register)
-                                && !matches!(sym, Sym::Virtual(_))
+                            sym == sym_of(&before.regs, register) && !matches!(sym, Sym::Virtual(_))
                         });
                     if kept {
                         return Ok(true);

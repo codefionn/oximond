@@ -1797,7 +1797,16 @@ pub(crate) fn compile_verified_tree_job(
     options: TraceCompileOptions,
     planned: Option<Arc<Vec<TreeMember>>>,
 ) -> Result<CompiledTrace, TraceCompileError> {
-    compile_with_input(&ir, Some(Arc::clone(&ir)), true, tier, None, options, None, planned)
+    compile_with_input(
+        &ir,
+        Some(Arc::clone(&ir)),
+        true,
+        tier,
+        None,
+        options,
+        None,
+        planned,
+    )
 }
 
 /// [`compile_trace_with`] for a tree `planned` was planned from (`plan_tree`
@@ -1812,7 +1821,16 @@ pub fn compile_trace_with_plan(
     options: TraceCompileOptions,
     planned: Option<&[TreeMember]>,
 ) -> Result<CompiledTrace, TraceCompileError> {
-    compile_with_input(ir, None, planned.is_some(), tier, None, options, planned, None)
+    compile_with_input(
+        ir,
+        None,
+        planned.is_some(),
+        tier,
+        None,
+        options,
+        planned,
+        None,
+    )
 }
 
 /// Like [`compile_trace`], but the guard branch with index `guard` (in the
@@ -1896,7 +1914,9 @@ fn compile_with_input(
         && let Some(root_arc) = ir_arc
     {
         if !root_arc.preheader.is_empty() {
-            return Err(TraceCompileError::Tree(crate::jit_ir::trace::TreeError::NotSource));
+            return Err(TraceCompileError::Tree(
+                crate::jit_ir::trace::TreeError::NotSource,
+            ));
         }
         super::member_cache::OptimizeInput::Root(root_arc)
     } else {
