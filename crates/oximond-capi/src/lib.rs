@@ -1353,6 +1353,22 @@ unsafe fn vm<'a>(l: *mut lua_State) -> &'a mut Vm {
 unsafe fn rt<'a>(l: *mut lua_State) -> &'a mut Runtime {
     &mut *(*l).runtime
 }
+/// Points every thread state of `main`'s family at a VM that moved. A C
+/// function may hold a thread state no callback has run on since the move
+/// (one `lua_newthread` made and a registry slot keeps), and each state reads
+/// the VM through its own copy of the pointers.
+///
+/// # Safety
+///
+/// `main` must be a live main `lua_State`.
+#[cold]
+#[inline(never)]
+unsafe fn retarget_threads(main: *mut lua_State, vm_ptr: *mut Vm, rt_ptr: *mut Runtime) {
+    for child in (*main).threads.values() {
+        (*child.0).vm = vm_ptr;
+        (*child.0).runtime = rt_ptr;
+    }
+}
 /// Registers `l`'s thread as the VM's main thread and seeds the registry entries the C API reads.
 ///
 /// # Safety
@@ -2342,41 +2358,40 @@ unsafe fn host_call_direct_abnormal(
             }
         }
         let frame_len = (*l).stack.frame_len();
-        let result =
-            if (status == 0 || status == 1) && count >= 0 && count as usize <= frame_len {
-                let first_ptr = (*l).stack.top.sub(count as usize);
-                let results_slice = std::slice::from_raw_parts_mut(first_ptr, count as usize);
-                if status == 1 {
-                    let mut values = vm_ref.runtime_mut().result_vec();
-                    values.extend_from_slice(results_slice);
-                    match (*l).pending_continuation.take() {
-                        Some(continuation) => {
-                            Err(request_continuation(vm_ref, l, values, continuation))
-                        }
-                        None => Err(vm_ref.request_host_yield(values)),
+        let result = if (status == 0 || status == 1) && count >= 0 && count as usize <= frame_len {
+            let first_ptr = (*l).stack.top.sub(count as usize);
+            let results_slice = std::slice::from_raw_parts_mut(first_ptr, count as usize);
+            if status == 1 {
+                let mut values = vm_ref.runtime_mut().result_vec();
+                values.extend_from_slice(results_slice);
+                match (*l).pending_continuation.take() {
+                    Some(continuation) => {
+                        Err(request_continuation(vm_ref, l, values, continuation))
                     }
-                } else {
-                    let mut results = results_slice.iter_mut();
-                    for index in 0..wanted {
-                        let value = results
-                            .next()
-                            .map_or(Value::Nil, |value| std::mem::replace(value, Value::Nil));
-                        *out.add(index) = value;
-                    }
-                    Ok(())
+                    None => Err(vm_ref.request_host_yield(values)),
                 }
             } else {
-                let value = pop(l);
-                Err(if status == 4 {
-                    RuntimeError::memory_error()
-                } else {
-                    match value {
-                        Value::Nil => RuntimeError::RaisedNil,
-                        value => RuntimeError::Raised(value),
-                    }
+                let mut results = results_slice.iter_mut();
+                for index in 0..wanted {
+                    let value = results
+                        .next()
+                        .map_or(Value::Nil, |value| std::mem::replace(value, Value::Nil));
+                    *out.add(index) = value;
                 }
-                .into())
-            };
+                Ok(())
+            }
+        } else {
+            let value = pop(l);
+            Err(if status == 4 {
+                RuntimeError::memory_error()
+            } else {
+                match value {
+                    Value::Nil => RuntimeError::RaisedNil,
+                    value => RuntimeError::Raised(value),
+                }
+            }
+            .into())
+        };
         (*l).stack.truncate_fast(old_len);
         (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).call_depth -= 1;
@@ -2431,6 +2446,9 @@ fn host_call_with<T>(
         if vm_moved {
             (*main).vm = vm_ptr;
             (*main).runtime = rt_ptr;
+            if old_vm != vm_ptr {
+                retarget_threads(main, vm_ptr, rt_ptr);
+            }
         }
         let l = match vm_ref.current_coroutine() {
             Some(thread) => thread_state(main, thread),
@@ -2440,6 +2458,9 @@ fn host_call_with<T>(
             if vm_moved {
                 (*main).vm = old_vm;
                 (*main).runtime = old_rt;
+                if old_vm != vm_ptr {
+                    retarget_threads(main, old_vm, old_rt);
+                }
             }
             return Err(RuntimeError::memory_error().into());
         }
@@ -2457,6 +2478,9 @@ fn host_call_with<T>(
             if vm_moved {
                 (*main).vm = old_vm;
                 (*main).runtime = old_rt;
+                if old_vm != vm_ptr {
+                    retarget_threads(main, old_vm, old_rt);
+                }
             }
             return Err(RuntimeError::message("C stack overflow").into());
         }
@@ -2508,34 +2532,33 @@ fn host_call_with<T>(
             }
         }
         let frame_len = (*l).stack.frame_len();
-        let result =
-            if (status == 0 || status == 1) && count >= 0 && count as usize <= frame_len {
-                let first_ptr = (*l).stack.top.sub(count as usize);
-                let results_slice = std::slice::from_raw_parts_mut(first_ptr, count as usize);
-                if status == 1 {
-                    let mut values = vm_ref.runtime_mut().result_vec();
-                    values.extend_from_slice(results_slice);
-                    match (*l).pending_continuation.take() {
-                        Some(continuation) => {
-                            Err(request_continuation(vm_ref, l, values, continuation))
-                        }
-                        None => Err(vm_ref.request_host_yield(values)),
+        let result = if (status == 0 || status == 1) && count >= 0 && count as usize <= frame_len {
+            let first_ptr = (*l).stack.top.sub(count as usize);
+            let results_slice = std::slice::from_raw_parts_mut(first_ptr, count as usize);
+            if status == 1 {
+                let mut values = vm_ref.runtime_mut().result_vec();
+                values.extend_from_slice(results_slice);
+                match (*l).pending_continuation.take() {
+                    Some(continuation) => {
+                        Err(request_continuation(vm_ref, l, values, continuation))
                     }
-                } else {
-                    Ok(finish(vm_ref, results_slice))
+                    None => Err(vm_ref.request_host_yield(values)),
                 }
             } else {
-                let value = pop(l);
-                Err(if status == 4 {
-                    RuntimeError::memory_error()
-                } else {
-                    match value {
-                        Value::Nil => RuntimeError::RaisedNil,
-                        value => RuntimeError::Raised(value),
-                    }
+                Ok(finish(vm_ref, results_slice))
+            }
+        } else {
+            let value = pop(l);
+            Err(if status == 4 {
+                RuntimeError::memory_error()
+            } else {
+                match value {
+                    Value::Nil => RuntimeError::RaisedNil,
+                    value => RuntimeError::Raised(value),
                 }
-                .into())
-            };
+            }
+            .into())
+        };
         (*l).stack.truncate_fast(old_len);
         (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).call_depth -= 1;
@@ -2558,6 +2581,9 @@ fn host_call_with<T>(
         if vm_moved {
             (*main).vm = old_vm;
             (*main).runtime = old_rt;
+            if old_vm != vm_ptr {
+                retarget_threads(main, old_vm, old_rt);
+            }
         }
         result
     }
@@ -4549,10 +4575,8 @@ unsafe fn oxi_pcall_general(
             if (*l).stack.spare_capacity() < wanted_count {
                 (*l).stack.grow_by(wanted_count);
             }
-            let written = vm(l).move_host_returned_into(
-                (*l).stack.top,
-                (nresults >= 0).then_some(wanted_count),
-            );
+            let written = vm(l)
+                .move_host_returned_into((*l).stack.top, (nresults >= 0).then_some(wanted_count));
             (*l).stack.top = (*l).stack.top.add(written);
             0
         }
@@ -4580,12 +4604,11 @@ pub unsafe extern "C" fn oxi_pcall(
     let start_ptr = (*l).stack.top.sub(nargs_u + 1);
     if let Value::Closure(handle) = *start_ptr {
         sync_roots(l);
-        if let Some(outcome) = vm(l).call_closure_from_host_move(
-            handle,
-            start_ptr.add(1),
-            nargs_u,
-            || (*l).stack.top = start_ptr,
-        ) {
+        if let Some(outcome) =
+            vm(l).call_closure_from_host_move(handle, start_ptr.add(1), nargs_u, || {
+                (*l).stack.top = start_ptr
+            })
+        {
             return match outcome {
                 Ok(()) => {
                     let count = vm(l).host_returned_len();
@@ -5213,6 +5236,9 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
         let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
         (*main).vm = vm_ptr;
         (*main).runtime = rt_ptr;
+        if old_vm != vm_ptr {
+            retarget_threads(main, vm_ptr, rt_ptr);
+        }
         let old_l_vm = (*l).vm;
         let old_l_rt = (*l).runtime;
         (*l).vm = vm_ptr;
@@ -5269,27 +5295,27 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
             }
         }
         let frame_len = (*l).stack.frame_len();
-        let returned =
-            if (result == 0 || result == 1) && count >= 0 && count as usize <= frame_len {
-                let first_ptr = (*l).stack.top.sub(count as usize);
-                let values = std::slice::from_raw_parts(first_ptr, count as usize).to_vec();
-                if result == 1 {
-                    match (*l).pending_continuation.take() {
-                        Some(next) => Err(request_continuation(vm_ref, l, values, next)),
-                        None => Err(vm_ref.request_host_yield(values)),
-                    }
-                } else {
-                    Ok(values)
+        let returned = if (result == 0 || result == 1) && count >= 0 && count as usize <= frame_len
+        {
+            let first_ptr = (*l).stack.top.sub(count as usize);
+            let values = std::slice::from_raw_parts(first_ptr, count as usize).to_vec();
+            if result == 1 {
+                match (*l).pending_continuation.take() {
+                    Some(next) => Err(request_continuation(vm_ref, l, values, next)),
+                    None => Err(vm_ref.request_host_yield(values)),
                 }
             } else {
-                let error = pop(l);
-                Err(if result == 4 {
-                    RuntimeError::memory_error()
-                } else {
-                    RuntimeError::Raised(error)
-                }
-                .into())
-            };
+                Ok(values)
+            }
+        } else {
+            let error = pop(l);
+            Err(if result == 4 {
+                RuntimeError::memory_error()
+            } else {
+                RuntimeError::Raised(error)
+            }
+            .into())
+        };
         (*l).stack.truncate(old_len);
         (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).call_depth -= 1;
@@ -5305,6 +5331,9 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
         (*l).runtime = old_l_rt;
         (*main).vm = old_vm;
         (*main).runtime = old_rt;
+        if old_vm != vm_ptr {
+            retarget_threads(main, old_vm, old_rt);
+        }
         returned
     }
 }
@@ -6787,7 +6816,15 @@ pub unsafe extern "C" fn oxi_settop(l: *mut lua_State, index: c_int) -> c_int {
 /// The reset may run `__close` metamethods and other Lua code.
 unsafe fn reset_thread(l: *mut lua_State) -> c_int {
     let result = vm(l).reset_host_coroutine((*l).thread);
-    (*l).stack.clear();
+    if (*l).call_depth == 0 {
+        (*l).stack.clear();
+    } else {
+        // A C function resets the state it runs on: its window empties and
+        // stays where it is, for the epilogues of the calls under it to
+        // restore their own bases below the top.
+        let base = (*l).stack.base_offset();
+        (*l).stack.truncate(base);
+    }
     (*l).pending_continuation = None;
     (*l).close_slots.clear();
     (*l).entry_pending = false;
@@ -7057,12 +7094,18 @@ fn hook_callback(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
         let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
         (*main).vm = vm_ptr;
         (*main).runtime = rt_ptr;
+        if old_vm != vm_ptr {
+            retarget_threads(main, vm_ptr, rt_ptr);
+        }
         let l = vm_ref
             .current_coroutine()
             .map_or(main, |thread| thread_state(main, thread));
         if l.is_null() {
             (*main).vm = old_vm;
             (*main).runtime = old_rt;
+            if old_vm != vm_ptr {
+                retarget_threads(main, old_vm, old_rt);
+            }
             return Err(RuntimeError::memory_error().into());
         }
         let old_l_vm = (*l).vm;
@@ -7074,6 +7117,9 @@ fn hook_callback(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
             (*l).runtime = old_l_rt;
             (*main).vm = old_vm;
             (*main).runtime = old_rt;
+            if old_vm != vm_ptr {
+                retarget_threads(main, old_vm, old_rt);
+            }
             return Ok(Vec::new());
         };
         let old_base_off = (*l).stack.base_offset();
@@ -7137,6 +7183,9 @@ fn hook_callback(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
         (*l).runtime = old_l_rt;
         (*main).vm = old_vm;
         (*main).runtime = old_rt;
+        if old_vm != vm_ptr {
+            retarget_threads(main, old_vm, old_rt);
+        }
         result
     }
 }
@@ -7333,6 +7382,9 @@ fn close_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Value
         let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
         (*main).vm = vm_ptr;
         (*main).runtime = rt_ptr;
+        if old_vm != vm_ptr {
+            retarget_threads(main, vm_ptr, rt_ptr);
+        }
         let old_l_vm = (*l).vm;
         let old_l_rt = (*l).runtime;
         (*l).vm = vm_ptr;
@@ -7357,6 +7409,9 @@ fn close_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Value
         (*l).runtime = old_l_rt;
         (*main).vm = old_vm;
         (*main).runtime = old_rt;
+        if old_vm != vm_ptr {
+            retarget_threads(main, old_vm, old_rt);
+        }
         result.map(|()| Vec::new())
     }
 }
