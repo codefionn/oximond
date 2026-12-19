@@ -215,7 +215,7 @@ pub(super) struct OptimizedMember {
 }
 
 impl OptimizedMember {
-    fn matches_exact(
+    fn matches(
         &self,
         source: &TraceIr,
         level: OptimizeLevel,
@@ -233,194 +233,6 @@ impl OptimizedMember {
             && (std::ptr::eq(cached, source) || *cached == *source)
             && self.writes.optimizes_alike(level, &self.optimized, writes)
     }
-
-    /// Whether `source` differs from `self.source` only in append-only tree
-    /// prefix banks (`pinned_closures`, `cell_aliases`, `root_constants`,
-    /// `root_slot_count`, `external`, `bindings`, `fields`, `header_live`) and
-    /// `Unchanged` padding on root-frame snapshots, so `self.optimized` can be
-    /// adapted in place without re-running the optimizer.
-    fn matches_prefix_growth(
-        &self,
-        source: &TraceIr,
-        level: OptimizeLevel,
-        flags: TracingOptFlags,
-        writes: &MemberWrites,
-    ) -> bool {
-        self.level == level
-            && self.flags == flags
-            && can_adapt_prefix(self.source.as_ir(), source)
-            && self.writes.optimizes_alike(level, &self.optimized, writes)
-    }
-
-    /// Adapts this cached member to a prefix-grown `new_source`, preserving its
-    /// optimization stats and exit plan (trailing `Unchanged` entries add no
-    /// exit values).
-    fn adapt_to_prefix(&mut self, new_source: CachedSource) {
-        let source = new_source.as_ir();
-        let adapted = adapt_optimized(&self.optimized, source);
-        let plan_weight = self.plan.as_ref().map_or(0, |(_, _, plan)| plan.weight());
-        self.weight = weight(source) + weight(&adapted) + plan_weight;
-        self.source = new_source;
-        self.optimized = Arc::new(adapted);
-    }
-}
-
-/// Whether `source` equals `cached` except for append-only tree banks
-/// (`pinned_closures`, `cell_aliases`, `root_constants`, `root_slot_count`,
-/// `external`, `bindings`, `fields`), `header_live`, and trailing `Unchanged`
-/// registers in root-frame snapshots.
-fn can_adapt_prefix(cached: &TraceIr, source: &TraceIr) -> bool {
-    let TraceIr {
-        id,
-        frames,
-        pinned_closures,
-        cell_aliases,
-        root_slot_count,
-        loop_tail,
-        function,
-        root_constants,
-        external,
-        entry,
-        frame_inputs,
-        seed_frames,
-        bindings,
-        fields,
-        loop_params,
-        values,
-        preheader,
-        body,
-        guards,
-        snapshots,
-        written_registers,
-        poll_snapshot,
-        terminator,
-        sides,
-        header_live: _,
-        counted,
-        boxed_control,
-        boxed_key,
-        boxed_value,
-        boxed_steps,
-        array_steps_plain,
-        keep_branch_guards,
-    } = cached;
-
-    if *id != source.id
-        || body.len() != source.body.len()
-        || values.len() != source.values.len()
-        || snapshots.len() != source.snapshots.len()
-        || frames.len() != source.frames.len()
-        || preheader.len() != source.preheader.len()
-        || guards.len() != source.guards.len()
-        || entry.inputs.len() != source.entry.inputs.len()
-        || loop_params.len() != source.loop_params.len()
-    {
-        return false;
-    }
-    let Some(added_ext) = source.external.len().checked_sub(external.len()) else {
-        return false;
-    };
-    if source.root_slot_count < *root_slot_count
-        || !source.pinned_closures.starts_with(pinned_closures)
-        || !source.cell_aliases.starts_with(cell_aliases)
-        || !source.root_constants.starts_with(root_constants)
-        || !source.external.starts_with(external)
-        || !source.bindings.starts_with(bindings)
-        || !source.fields.starts_with(fields)
-    {
-        return false;
-    }
-    let (Some(cached_root), Some(source_root)) = (frames.first(), source.frames.first()) else {
-        return false;
-    };
-    if usize::from(source_root.register_count)
-        != usize::from(cached_root.register_count) + added_ext
-        || cached_root.code_len != source_root.code_len
-        || cached_root.inlined != source_root.inlined
-        || cached_root.activation != source_root.activation
-        || frames[1..] != source.frames[1..]
-    {
-        return false;
-    }
-    if *loop_tail != source.loop_tail
-        || *function != source.function
-        || *entry != source.entry
-        || *frame_inputs != source.frame_inputs
-        || *seed_frames != source.seed_frames
-        || *loop_params != source.loop_params
-        || *values != source.values
-        || *preheader != source.preheader
-        || *body != source.body
-        || *guards != source.guards
-        || *written_registers != source.written_registers
-        || *poll_snapshot != source.poll_snapshot
-        || *terminator != source.terminator
-        || *sides != source.sides
-        || *counted != source.counted
-        || *boxed_control != source.boxed_control
-        || *boxed_key != source.boxed_key
-        || *boxed_value != source.boxed_value
-        || *boxed_steps != source.boxed_steps
-        || *array_steps_plain != source.array_steps_plain
-        || *keep_branch_guards != source.keep_branch_guards
-    {
-        return false;
-    }
-    snapshots
-        .iter()
-        .zip(&source.snapshots)
-        .all(|(old_snap, new_snap)| {
-            old_snap.id == new_snap.id
-                && old_snap.phase == new_snap.phase
-                && old_snap.effect_position == new_snap.effect_position
-                && old_snap.counted == new_snap.counted
-                && old_snap.frames.len() == new_snap.frames.len()
-                && old_snap.virtuals == new_snap.virtuals
-                && old_snap.slices == new_snap.slices
-                && old_snap.numbers == new_snap.numbers
-                && old_snap.frames[1..] == new_snap.frames[1..]
-                && match (old_snap.frames.first(), new_snap.frames.first()) {
-                    (Some(old_f), Some(new_f)) => {
-                        old_f.frame == new_f.frame
-                            && old_f.last_interpreted_pc == new_f.last_interpreted_pc
-                            && new_f.registers.is_unchanged_extension_of(&old_f.registers)
-                    }
-                    (None, None) => true,
-                    _ => false,
-                }
-        })
-}
-
-/// Adapts a cached optimized member to `source`'s extended prefix banks and
-/// root-frame register window.
-fn adapt_optimized(optimized: &TraceIr, source: &TraceIr) -> TraceIr {
-    use crate::jit_ir::trace::{RegisterEntry, RegisterMap};
-    let mut out = optimized.clone();
-    let old_reg_count = out.frames[0].register_count;
-    let new_reg_count = source.frames[0].register_count;
-    out.frames[0].register_count = new_reg_count;
-    out.pinned_closures.clone_from(&source.pinned_closures);
-    out.cell_aliases.clone_from(&source.cell_aliases);
-    out.root_slot_count = source.root_slot_count;
-    out.root_constants.clone_from(&source.root_constants);
-    out.external.clone_from(&source.external);
-    out.bindings.clone_from(&source.bindings);
-    out.fields.clone_from(&source.fields);
-    out.header_live.clone_from(&source.header_live);
-    if new_reg_count != old_reg_count {
-        let len = usize::from(new_reg_count);
-        let mut previous: Option<RegisterMap> = None;
-        for snapshot in &mut out.snapshots {
-            if let Some(frame) = snapshot.frames.first_mut() {
-                frame.registers =
-                    frame
-                        .registers
-                        .resized(len, RegisterEntry::Unchanged, previous.as_ref());
-                previous = Some(frame.registers.clone());
-            }
-        }
-    }
-    out
 }
 
 /// The optimized members of the trees compiled last, by root trace id,
@@ -499,40 +311,26 @@ impl OptimizedMembers {
 
         let mut process_member =
             |index: usize, source_ir: &TraceIr, into_cached: &mut dyn FnMut() -> CachedSource| {
-                let writes_m = writes.for_member(index);
-                let read = writes_m.read_by(source_ir);
-                let entry = if let Some(position) = previous
+                let writes = writes.for_member(index);
+                let read = writes.read_by(source_ir);
+                let known = previous
                     .iter()
-                    .position(|known| known.matches_exact(source_ir, level, flags, &read))
-                {
+                    .position(|known| known.matches(source_ir, level, flags, &read));
+                let entry = if let Some(position) = known {
                     self.hits += 1;
                     let entry = previous.swap_remove(position);
                     // Debug builds, the tests among them, check every reuse
                     // against what the optimizer makes now.
                     debug_assert!(
-                        optimize_tree_member(source_ir, level, flags, &writes_m)
+                        optimize_tree_member(source_ir, level, flags, &writes)
                             == ((*entry.optimized).clone(), entry.stats),
                         "the cached optimization of member {index} of tree {id:?} differs from a \
                      fresh one",
                     );
                     entry
-                } else if let Some(position) = previous
-                    .iter()
-                    .position(|known| known.matches_prefix_growth(source_ir, level, flags, &read))
-                {
-                    self.hits += 1;
-                    let mut entry = previous.swap_remove(position);
-                    entry.adapt_to_prefix(into_cached());
-                    debug_assert!(
-                        optimize_tree_member(source_ir, level, flags, &writes_m)
-                            == ((*entry.optimized).clone(), entry.stats),
-                        "the prefix-adapted optimization of member {index} of tree {id:?} differs \
-                     from a fresh one",
-                    );
-                    entry
                 } else {
                     self.misses += 1;
-                    let (ir, stats) = optimize_tree_member(source_ir, level, flags, &writes_m);
+                    let (ir, stats) = optimize_tree_member(source_ir, level, flags, &writes);
                     let w = weight(source_ir) + weight(&ir);
                     OptimizedMember {
                         level,
@@ -562,12 +360,13 @@ impl OptimizedMembers {
                 for (index, member) in vec.into_iter().enumerate() {
                     let mut slot = Some(member.ir);
                     let ir_ref: &TraceIr = slot.as_ref().expect("present");
+                    // SAFETY/borrow split: optimize while borrowed, then move out on miss.
                     let writes_m = writes.for_member(index);
                     let read = writes_m.read_by(ir_ref);
-                    let entry = if let Some(position) = previous
+                    let known = previous
                         .iter()
-                        .position(|known| known.matches_exact(ir_ref, level, flags, &read))
-                    {
+                        .position(|known| known.matches(ir_ref, level, flags, &read));
+                    let entry = if let Some(position) = known {
                         self.hits += 1;
                         let entry = previous.swap_remove(position);
                         debug_assert!(
@@ -575,21 +374,6 @@ impl OptimizedMembers {
                                 == ((*entry.optimized).clone(), entry.stats),
                             "the cached optimization of member {index} of tree {id:?} differs from a \
                              fresh one",
-                        );
-                        entry
-                    } else if let Some(position) = previous
-                        .iter()
-                        .position(|known| known.matches_prefix_growth(ir_ref, level, flags, &read))
-                    {
-                        self.hits += 1;
-                        let mut entry = previous.swap_remove(position);
-                        let moved = slot.take().expect("present");
-                        entry.adapt_to_prefix(CachedSource::Owned(moved));
-                        debug_assert!(
-                            optimize_tree_member(entry.source.as_ir(), level, flags, &writes_m)
-                                == ((*entry.optimized).clone(), entry.stats),
-                            "the prefix-adapted optimization of member {index} of tree {id:?} \
-                             differs from a fresh one",
                         );
                         entry
                     } else {
@@ -617,31 +401,16 @@ impl OptimizedMembers {
                 let ir_ref: &TraceIr = slot.as_ref().expect("present");
                 let writes_m = writes.for_member(0);
                 let read = writes_m.read_by(ir_ref);
-                let entry = if let Some(position) = previous
+                let known = previous
                     .iter()
-                    .position(|known| known.matches_exact(ir_ref, level, flags, &read))
-                {
+                    .position(|known| known.matches(ir_ref, level, flags, &read));
+                let entry = if let Some(position) = known {
                     self.hits += 1;
                     let entry = previous.swap_remove(position);
                     debug_assert!(
                         optimize_tree_member(ir_ref, level, flags, &writes_m)
                             == ((*entry.optimized).clone(), entry.stats),
                         "the cached optimization of member 0 of tree {id:?} differs from a \
-                         fresh one",
-                    );
-                    entry
-                } else if let Some(position) = previous
-                    .iter()
-                    .position(|known| known.matches_prefix_growth(ir_ref, level, flags, &read))
-                {
-                    self.hits += 1;
-                    let mut entry = previous.swap_remove(position);
-                    let moved = slot.take().expect("present");
-                    entry.adapt_to_prefix(CachedSource::Root(moved));
-                    debug_assert!(
-                        optimize_tree_member(entry.source.as_ir(), level, flags, &writes_m)
-                            == ((*entry.optimized).clone(), entry.stats),
-                        "the prefix-adapted optimization of member 0 of tree {id:?} differs from a \
                          fresh one",
                     );
                     entry

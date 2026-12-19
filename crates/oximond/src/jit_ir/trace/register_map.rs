@@ -173,55 +173,6 @@ impl RegisterMap {
         }
     }
 
-    /// Whether this map equals `prefix` followed by zero or more
-    /// [`RegisterEntry::Unchanged`] entries (as produced by [`Self::resized`]
-    /// when a tree's external window grows).
-    #[must_use]
-    pub fn is_unchanged_extension_of(&self, prefix: &Self) -> bool {
-        if self.len() < prefix.len() {
-            return false;
-        }
-        if self.len() == prefix.len() {
-            return self == prefix;
-        }
-        let full = prefix.len() / RUN;
-        for run in 0..full {
-            if !Arc::ptr_eq(&self.runs[run], &prefix.runs[run])
-                && *self.runs[run] != *prefix.runs[run]
-            {
-                return false;
-            }
-        }
-        let rem = prefix.len() % RUN;
-        let mut run = full;
-        if rem != 0 {
-            let theirs = &prefix.runs[run];
-            let ours = &self.runs[run];
-            if ours[..rem] != theirs[..rem] {
-                return false;
-            }
-            let end = (self.len() - run * RUN).min(RUN);
-            if ours[rem..end]
-                .iter()
-                .any(|entry| !matches!(entry, RegisterEntry::Unchanged))
-            {
-                return false;
-            }
-            run += 1;
-        }
-        while run < self.runs.len() {
-            let end = (self.len() - run * RUN).min(RUN);
-            if self.runs[run][..end]
-                .iter()
-                .any(|entry| !matches!(entry, RegisterEntry::Unchanged))
-            {
-                return false;
-            }
-            run += 1;
-        }
-        true
-    }
-
     /// How many runs the map has.
     #[must_use]
     pub fn run_count(&self) -> usize {
