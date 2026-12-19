@@ -984,8 +984,7 @@ fn fold_candidate_of(
         else {
             continue;
         };
-        let (below, ..) =
-            limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
+        let (below, ..) = limit_shape(*left == next, *comparison == Comparison::LessThan, expected);
         found.push((index, at, condition, expected, guard, below, !on_next));
     }
     (0..plan.inductions.len()).find_map(|index| {
@@ -3850,16 +3849,18 @@ impl<'a> Lowerer<'a, '_> {
             self.prove(Cc::Lt, len, self.fuel, entry);
         }
         let limits = self.bound_limits(&plan, &steps, args, entry)?;
-        let fold = folding.map(|(induction, condition, expected, guard, tests_first)| Fold {
-            induction,
-            upward: plan.inductions[induction].upward,
-            tests_first,
-            guard,
-            condition,
-            expected,
-            range_end: NONE,
-            end: NONE,
-        });
+        let fold = folding.map(
+            |(induction, condition, expected, guard, tests_first)| Fold {
+                induction,
+                upward: plan.inductions[induction].upward,
+                tests_first,
+                guard,
+                condition,
+                expected,
+                range_end: NONE,
+                end: NONE,
+            },
+        );
         if let Some(fold) = fold
             && fold.tests_first
         {
@@ -4443,7 +4444,9 @@ impl<'a> Lowerer<'a, '_> {
         let stepped = copies[at];
         let one = self.iconst(1);
         let zero = self.iconst(0);
-        let remaining_carried = derived.is_none().then(|| self.f.bin(Op::Sub, self.fuel, one));
+        let remaining_carried = derived
+            .is_none()
+            .then(|| self.f.bin(Op::Sub, self.fuel, one));
         // The exits of the block are filled inside it, from its values:
         // no guard outside the block leaves through them.
         let out = if fold.upward { Cc::Gt } else { Cc::Lt };

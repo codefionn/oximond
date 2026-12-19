@@ -370,12 +370,7 @@ fn unsigned_byte_compares_fuse_in_memory() {
         let sum2 = f.end_if(open, &[(inc, sum)]);
         let i2 = f.bin(Op::Add, i, one);
         let fuel2 = f.bin(Op::Sub, fuel, one);
-        f.guard(
-            Cc::Lt,
-            i2,
-            n,
-            &[(i2, 0), (sum2, 1), (fuel2, CONTROL_SLOT)],
-        );
+        f.guard(Cc::Lt, i2, n, &[(i2, 0), (sum2, 1), (fuel2, CONTROL_SLOT)]);
         f.guard(
             Cc::Gt,
             fuel2,

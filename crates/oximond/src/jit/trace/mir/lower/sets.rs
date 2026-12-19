@@ -477,12 +477,7 @@ impl Lowerer<'_, '_> {
             let open_in = self.f.begin_if(Cc::Ult, next_border, words.len);
             let next_tag = self.load8(words.base, off, 16);
             let open_nil = self.f.begin_if(Cc::Eq, next_tag, zero);
-            self.store_at(
-                address,
-                Off::K(0),
-                i64::from(layout.border),
-                next_border,
-            );
+            self.store_at(address, Off::K(0), i64::from(layout.border), next_border);
             let ok = self.f.end_if(open_nil, &[(one, zero)]);
             self.f.end_if(open_in, &[(ok, zero)])
         } else {
