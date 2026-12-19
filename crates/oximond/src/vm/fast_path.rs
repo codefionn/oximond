@@ -2533,6 +2533,422 @@ impl Vm {
                             }
                         }};
                     }
+                    // The two call instructions, `Call` and `CallOne`, share one body
+                    // (`call_arm!`), expanded once for each with the form as a literal:
+                    // neither copy tests the opcode again to find its operands, which
+                    // the shared arm did several times on the way to a native.
+                    // A plain Lua closure is called without storing
+                    // the loop's state. A hooked run keeps the general
+                    // routine, which evaluates inline plans under a
+                    // count hook.
+                    //
+                    // One copy of the code per form of the call keeps
+                    // the decoding of its operands out of the run time.
+                    macro_rules! plain_call {
+                        ($callee:expr, $target:expr, $results:expr, $first:expr, $count:expr, $consecutive:expr) => {{
+                            let caller_chunk: *const crate::bytecode::Chunk = chunk;
+                            // What follows a push that bound the
+                            // loop to the new activation.
+                            macro_rules! landed {
+                                () => {{
+                                    // Tracing mode offers the entry of
+                                    // a direct self call to the tracer,
+                                    // as `call_closure` does. The
+                                    // interpreter's copy has no test.
+                                    if !DIRECT
+                                        && tracing
+                                        && std::ptr::eq(entry_chunk, caller_chunk)
+                                        && !self.jit.trace.entry_rejected(entry_chunk as usize)
+                                        && let Some(exit) = self.note_plain_call_landing(stack)
+                                    {
+                                        return Ok(exit);
+                                    }
+                                    // Calls are safepoints. A check
+                                    // that finds nothing to do is
+                                    // remembered, so the calls that
+                                    // follow without an allocation
+                                    // skip it.
+                                    let serial = self.runtime.allocation_serial();
+                                    if serial != self.gc_observed_allocation_serial {
+                                        if self.runtime.gc_needs_collection() {
+                                            return Ok(FastExit::Safepoint);
+                                        }
+                                        self.gc_observed_allocation_serial = serial;
+                                    }
+                                    continue 'rebind;
+                                }};
+                            }
+                            // A flag raised from another thread must
+                            // stop a run of calls that never jumps
+                            // backwards; the general path delivers it.
+                            let pushed = if self.interrupt_pending() {
+                                Entered::Other(PlainCall::Declined)
+                            } else {
+                                // The callee that ran last at the
+                                // new depth goes into the record it
+                                // left there.
+                                let caller = frame!();
+                                // SAFETY: `caller` is the live top
+                                // record and the registers its window.
+                                #[allow(unsafe_code)]
+                                let entered = unsafe {
+                                    stack.push_marked_call_at(
+                                        &self.runtime,
+                                        caller,
+                                        registers.as_mut_ptr(),
+                                        $callee,
+                                        $target,
+                                        $results,
+                                        $first,
+                                        $count,
+                                        pc,
+                                    )
+                                };
+                                if !entered.0.is_null() {
+                                    // The record of a marked push
+                                    // is the one after the caller's,
+                                    // and the push read its chunk. A
+                                    // plain activation starts at
+                                    // zero.
+                                    // SAFETY: that record exists.
+                                    #[allow(unsafe_code)]
+                                    unsafe {
+                                        set_frame!(caller.add(1));
+                                    }
+                                    window = entered.0.cast::<[Value; REGISTER_WINDOW]>();
+                                    entry_pc = 0;
+                                    entry_chunk = entered.1;
+                                    landed!();
+                                } else {
+                                    // Every other call. Its operands
+                                    // and its callee are read again,
+                                    // from a word and a window the
+                                    // compiler cannot relate to the
+                                    // ones above: kept from there,
+                                    // they were spilled on the path
+                                    // of the marked push.
+                                    let word = Instruction::from_raw(opaque_word(
+                                        instruction.raw() as usize,
+                                    ) as u32);
+                                    let window = opaque(registers.as_mut_ptr());
+                                    let (function, first, count, results) = if $consecutive {
+                                        (
+                                            usize::from(word.a()),
+                                            usize::from(word.a()) + 1,
+                                            usize::from(word.b()),
+                                            word.c(),
+                                        )
+                                    } else {
+                                        (usize::from(word.b()), usize::from(word.c()), 1, 1)
+                                    };
+                                    // SAFETY: the register held a
+                                    // closure a few instructions ago
+                                    // and nothing wrote it since;
+                                    // `frame!()` is the live top
+                                    // record and `window` its window.
+                                    #[allow(unsafe_code)]
+                                    unsafe {
+                                        let Some(callee) = closure_handle(&*window.add(function))
+                                        else {
+                                            std::hint::unreachable_unchecked()
+                                        };
+                                        stack.push_closure_call(
+                                            &self.runtime,
+                                            frame!(),
+                                            window,
+                                            callee,
+                                            word.a(),
+                                            results,
+                                            first,
+                                            count,
+                                            pc,
+                                            $consecutive,
+                                        )
+                                    }
+                                }
+                            };
+                            match pushed {
+                                Entered::Fast { .. }
+                                | Entered::Other(PlainCall::Pushed) => {
+                                    // The new activation is the top
+                                    // record, and its window lies
+                                    // inside the stack (the push
+                                    // grew it): bind the loop to it
+                                    // without the prologue. This
+                                    // comes before the safepoint
+                                    // check below, so that the
+                                    // values stay in the loop's own
+                                    // variables and are not spilled
+                                    // and reloaded around its call.
+                                    if let Entered::Fast {
+                                        frame: pushed_frame,
+                                        window: pushed_window,
+                                    } = pushed
+                                    {
+                                        // The push held both in
+                                        // registers; a plain
+                                        // activation starts at zero.
+                                        set_frame!(pushed_frame);
+                                        window = pushed_window
+                                            .cast::<[Value; REGISTER_WINDOW]>();
+                                        entry_pc = 0;
+                                        // SAFETY: the pushed record
+                                        // is the live top.
+                                        #[allow(unsafe_code)]
+                                        unsafe {
+                                            entry_chunk = (*pushed_frame).chunk.address();
+                                        }
+                                    } else {
+                                        #[allow(unsafe_code)]
+                                        unsafe {
+                                            let (top, values) = stack.top_raw();
+                                            set_frame!(top);
+                                            window = values
+                                                .add((*top).base as usize)
+                                                .cast::<[Value; REGISTER_WINDOW]>();
+                                        }
+                                        rebind_from_record!();
+                                    }
+                                    landed!();
+                                }
+                                // A counted run leaves every call
+                                // the push declined to the general
+                                // routine after the macro, which
+                                // marks the instruction as counted.
+                                Entered::Other(_) if HOOKED => {}
+                                Entered::Other(PlainCall::Leave) => {
+                                    return Self::call_plain_leave(stack, pc, jump);
+                                }
+                                Entered::Other(PlainCall::Plan) => {
+                                    self.remember_plan_callee(stack, instruction);
+                                    match self
+                                        .call_plain_declined(stack, instruction, pc, jump, tracing)
+                                        .map_err(|error| *error)?
+                                    {
+                                        None => continue 'activations,
+                                        Some(exit) => return Ok(exit),
+                                    }
+                                }
+                                Entered::Other(PlainCall::Declined) => match self
+                                    .call_plain_declined(stack, instruction, pc, jump, tracing)
+                                    .map_err(|error| *error)?
+                                {
+                                    None => continue 'activations,
+                                    Some(exit) => return Ok(exit),
+                                },
+                            }
+                        }};
+                    }
+                    macro_rules! call_arm {
+                        ($one:literal) => {{
+                        if (direct_calls && !HOOKED && !RECORD) || counted_calls {
+                            if !$one {
+                                if let Some(callee) = closure_handle(&registers[a])
+                                    && self.plan_callee != callee.native_identity() as u32
+                                {
+                                    plain_call!(
+                                        callee,
+                                        instruction.a(),
+                                        instruction.c(),
+                                        a + 1,
+                                        usize::from(instruction.b()),
+                                        true
+                                    );
+                                }
+                            } else if let Some(callee) =
+                                closure_handle(&registers[usize::from(instruction.b())])
+                                && self.plan_callee != callee.native_identity() as u32
+                            {
+                                plain_call!(
+                                    callee,
+                                    instruction.a(),
+                                    1,
+                                    usize::from(instruction.c()),
+                                    1,
+                                    false
+                                );
+                            }
+                        }
+                        let function = if !$one {
+                            a
+                        } else {
+                            usize::from(instruction.b())
+                        };
+                        // `tostring` and a literal `string.gsub` run in
+                        // place with the natives.
+                        let native = matches!(
+                            registers[function],
+                            Value::NativeFunction(_)
+                                | Value::BuiltinFunction(
+                                    BuiltinFunction::ToString
+                                        | BuiltinFunction::StringGsub
+                                        | BuiltinFunction::Pairs
+                                        | BuiltinFunction::IPairs
+                                        | BuiltinFunction::Next
+                                )
+                        );
+                        // A native runs in place: it needs no frame views,
+                        // so the loop's state stays in machine registers.
+                        if native {
+                            // A host callback with a fixed result count
+                            // runs here, with the loop's state stored for
+                            // it and nothing bound again afterwards: the
+                            // stack is parked where it stands while the
+                            // callback runs (see `call_host_in_registers`),
+                            // so the record, the window and the code this
+                            // loop holds are the ones it comes back to.
+                            // Leaving for `native_call_activation` cost a
+                            // declined window call and a pass of the
+                            // activation prologue per call.
+                            if !HOOKED
+                                && !RECORD
+                                && let Value::NativeFunction(host) = registers[function]
+                                && (instruction.c() != 0
+                                    || $one)
+                                && self.host_call_in_fast_loop(
+                                    host,
+                                    if !$one {
+                                        usize::from(instruction.b())
+                                    } else {
+                                        1
+                                    },
+                                )
+                            {
+                                store_state!();
+                                match self.host_call_activation(stack, instruction, host)? {
+                                    None => {
+                                        pc = next;
+                                        continue;
+                                    }
+                                    Some(exit) => return Ok(exit),
+                                }
+                            }
+                            let window = (running!().top - running!().base) as usize;
+                            // A call whose results are open, of a native
+                            // that returns one value, leaves it as the
+                            // open results without the general path
+                            // (`call_native_in_window` declines it).
+                            let step = if !HOOKED
+                                && !RECORD
+                                && instruction.c() == 0
+                                && !$one
+                            {
+                                self.open_native_in_window(
+                                    registers,
+                                    frame!(),
+                                    instruction,
+                                    chunk.code.get(next).copied(),
+                                    window,
+                                )
+                            } else {
+                                self.call_native_in_window(
+                                    registers,
+                                    instruction,
+                                    window,
+                                    stack.len(),
+                                    false,
+                                )
+                            };
+                            match step {
+                                Ok(NativeStep::Declined) => {}
+                                Ok(NativeStep::Done) => {
+                                    pc = next;
+                                    if self.interrupt_pending() {
+                                        // Past the call: the next
+                                        // instruction is not counted yet.
+                                        store_state!();
+                                        return Ok(FastExit::Fallback);
+                                    }
+                                    continue;
+                                }
+                                Ok(NativeStep::Safepoint) => {
+                                    pc = next;
+                                    exit!(FastExit::Safepoint);
+                                }
+                                Ok(NativeStep::Backedge) => {
+                                    pc = next;
+                                    exit!(FastExit::Backedge);
+                                }
+                                Ok(NativeStep::Hooked(native, argument_count)) => {
+                                    pc = next;
+                                    store_state!();
+                                    if let Some(exit) =
+                                        self.native_hooked(stack, native, argument_count)?
+                                    {
+                                        return Ok(exit);
+                                    }
+                                    continue 'activations;
+                                }
+                                Ok(NativeStep::Fused) => {
+                                    pc = next + 1;
+                                    if self.interrupt_pending() {
+                                        store_state!();
+                                        return Ok(FastExit::Fallback);
+                                    }
+                                    continue;
+                                }
+                                Ok(NativeStep::FusedExit(backedge)) => {
+                                    pc = next + 1;
+                                    exit!(if backedge {
+                                        FastExit::Backedge
+                                    } else {
+                                        FastExit::Safepoint
+                                    });
+                                }
+                                Err(error) => {
+                                    // A fused pair's error belongs to its
+                                    // second call.
+                                    pc = next + usize::from(std::mem::take(
+                                        &mut self.fused_open_error,
+                                    ));
+                                    store_state!();
+                                    return Err(self.native_error(
+                                        &stack[stack.len() - 1],
+                                        stack.len().checked_sub(2).map(|i| &stack[i]),
+                                        error,
+                                    ));
+                                }
+                            }
+                        }
+                        mark_fetched!();
+                        store_state!();
+                        #[cfg(feature = "op-stats")]
+                        if let Value::Closure(closure) = registers[function] {
+                            crate::vm::op_stats::closure_call(
+                                &self.runtime,
+                                &running!().chunk.as_arc(),
+                                pc,
+                                instruction,
+                                &registers[..],
+                                stack.open_top() > 0,
+                                closure,
+                            );
+                        }
+                        // A table or userdata goes the same way, for the
+                        // plain `__call` closure its metatable may hold.
+                        if DIRECT
+                            && matches!(
+                                registers[function],
+                                Value::Closure(_) | Value::Table(_) | Value::Userdata(_)
+                            )
+                        {
+                            match self
+                                .call_closure_general(stack, instruction)
+                                .map_err(|error| *error)?
+                            {
+                                None => continue 'activations,
+                                Some(exit) => return Ok(exit),
+                            }
+                        }
+                        if tracing && matches!(registers[function], Value::Closure(_)) {
+                            match self.call_closure::<true>(stack, instruction)? {
+                                None => continue 'activations,
+                                Some(exit) => return Ok(exit),
+                            }
+                        }
+                        break (instruction, native);
+                        }};
+                    }
                     // Dispatch on the raw opcode byte. The wildcard arm is unreachable
                     // (validated chunks hold no larger opcode), which lets the
                     // compiler drop the range check in front of the jump table.
@@ -3372,416 +3788,8 @@ impl Vm {
                         // Activation switches run outside this loop, which keeps its
                         // dispatch state in machine registers. The state is stored as
                         // for an exit, with `pc` still at the switching instruction.
-                        op::CALL | op::CALL_ONE => {
-                            // A plain Lua closure is called without storing
-                            // the loop's state. A hooked run keeps the general
-                            // routine, which evaluates inline plans under a
-                            // count hook.
-                            //
-                            // One copy of the code per form of the call keeps
-                            // the decoding of its operands out of the run time.
-                            macro_rules! plain_call {
-                                ($callee:expr, $target:expr, $results:expr, $first:expr, $count:expr, $consecutive:expr) => {{
-                                    let caller_chunk: *const crate::bytecode::Chunk = chunk;
-                                    // What follows a push that bound the
-                                    // loop to the new activation.
-                                    macro_rules! landed {
-                                        () => {{
-                                            // Tracing mode offers the entry of
-                                            // a direct self call to the tracer,
-                                            // as `call_closure` does. The
-                                            // interpreter's copy has no test.
-                                            if !DIRECT
-                                                && tracing
-                                                && std::ptr::eq(entry_chunk, caller_chunk)
-                                                && !self.jit.trace.entry_rejected(entry_chunk as usize)
-                                                && let Some(exit) = self.note_plain_call_landing(stack)
-                                            {
-                                                return Ok(exit);
-                                            }
-                                            // Calls are safepoints. A check
-                                            // that finds nothing to do is
-                                            // remembered, so the calls that
-                                            // follow without an allocation
-                                            // skip it.
-                                            let serial = self.runtime.allocation_serial();
-                                            if serial != self.gc_observed_allocation_serial {
-                                                if self.runtime.gc_needs_collection() {
-                                                    return Ok(FastExit::Safepoint);
-                                                }
-                                                self.gc_observed_allocation_serial = serial;
-                                            }
-                                            continue 'rebind;
-                                        }};
-                                    }
-                                    // A flag raised from another thread must
-                                    // stop a run of calls that never jumps
-                                    // backwards; the general path delivers it.
-                                    let pushed = if self.interrupt_pending() {
-                                        Entered::Other(PlainCall::Declined)
-                                    } else {
-                                        // The callee that ran last at the
-                                        // new depth goes into the record it
-                                        // left there.
-                                        let caller = frame!();
-                                        // SAFETY: `caller` is the live top
-                                        // record and the registers its window.
-                                        #[allow(unsafe_code)]
-                                        let entered = unsafe {
-                                            stack.push_marked_call_at(
-                                                &self.runtime,
-                                                caller,
-                                                registers.as_mut_ptr(),
-                                                $callee,
-                                                $target,
-                                                $results,
-                                                $first,
-                                                $count,
-                                                pc,
-                                            )
-                                        };
-                                        if !entered.0.is_null() {
-                                            // The record of a marked push
-                                            // is the one after the caller's,
-                                            // and the push read its chunk. A
-                                            // plain activation starts at
-                                            // zero.
-                                            // SAFETY: that record exists.
-                                            #[allow(unsafe_code)]
-                                            unsafe {
-                                                set_frame!(caller.add(1));
-                                            }
-                                            window = entered.0.cast::<[Value; REGISTER_WINDOW]>();
-                                            entry_pc = 0;
-                                            entry_chunk = entered.1;
-                                            landed!();
-                                        } else {
-                                            // Every other call. Its operands
-                                            // and its callee are read again,
-                                            // from a word and a window the
-                                            // compiler cannot relate to the
-                                            // ones above: kept from there,
-                                            // they were spilled on the path
-                                            // of the marked push.
-                                            let word = Instruction::from_raw(opaque_word(
-                                                instruction.raw() as usize,
-                                            ) as u32);
-                                            let window = opaque(registers.as_mut_ptr());
-                                            let (function, first, count, results) = if $consecutive {
-                                                (
-                                                    usize::from(word.a()),
-                                                    usize::from(word.a()) + 1,
-                                                    usize::from(word.b()),
-                                                    word.c(),
-                                                )
-                                            } else {
-                                                (usize::from(word.b()), usize::from(word.c()), 1, 1)
-                                            };
-                                            // SAFETY: the register held a
-                                            // closure a few instructions ago
-                                            // and nothing wrote it since;
-                                            // `frame!()` is the live top
-                                            // record and `window` its window.
-                                            #[allow(unsafe_code)]
-                                            unsafe {
-                                                let Some(callee) = closure_handle(&*window.add(function))
-                                                else {
-                                                    std::hint::unreachable_unchecked()
-                                                };
-                                                stack.push_closure_call(
-                                                    &self.runtime,
-                                                    frame!(),
-                                                    window,
-                                                    callee,
-                                                    word.a(),
-                                                    results,
-                                                    first,
-                                                    count,
-                                                    pc,
-                                                    $consecutive,
-                                                )
-                                            }
-                                        }
-                                    };
-                                    match pushed {
-                                        Entered::Fast { .. }
-                                        | Entered::Other(PlainCall::Pushed) => {
-                                            // The new activation is the top
-                                            // record, and its window lies
-                                            // inside the stack (the push
-                                            // grew it): bind the loop to it
-                                            // without the prologue. This
-                                            // comes before the safepoint
-                                            // check below, so that the
-                                            // values stay in the loop's own
-                                            // variables and are not spilled
-                                            // and reloaded around its call.
-                                            if let Entered::Fast {
-                                                frame: pushed_frame,
-                                                window: pushed_window,
-                                            } = pushed
-                                            {
-                                                // The push held both in
-                                                // registers; a plain
-                                                // activation starts at zero.
-                                                set_frame!(pushed_frame);
-                                                window = pushed_window
-                                                    .cast::<[Value; REGISTER_WINDOW]>();
-                                                entry_pc = 0;
-                                                // SAFETY: the pushed record
-                                                // is the live top.
-                                                #[allow(unsafe_code)]
-                                                unsafe {
-                                                    entry_chunk = (*pushed_frame).chunk.address();
-                                                }
-                                            } else {
-                                                #[allow(unsafe_code)]
-                                                unsafe {
-                                                    let (top, values) = stack.top_raw();
-                                                    set_frame!(top);
-                                                    window = values
-                                                        .add((*top).base as usize)
-                                                        .cast::<[Value; REGISTER_WINDOW]>();
-                                                }
-                                                rebind_from_record!();
-                                            }
-                                            landed!();
-                                        }
-                                        // A counted run leaves every call
-                                        // the push declined to the general
-                                        // routine after the macro, which
-                                        // marks the instruction as counted.
-                                        Entered::Other(_) if HOOKED => {}
-                                        Entered::Other(PlainCall::Leave) => {
-                                            return Self::call_plain_leave(stack, pc, jump);
-                                        }
-                                        Entered::Other(PlainCall::Plan) => {
-                                            self.remember_plan_callee(stack, instruction);
-                                            match self
-                                                .call_plain_declined(stack, instruction, pc, jump, tracing)
-                                                .map_err(|error| *error)?
-                                            {
-                                                None => continue 'activations,
-                                                Some(exit) => return Ok(exit),
-                                            }
-                                        }
-                                        Entered::Other(PlainCall::Declined) => match self
-                                            .call_plain_declined(stack, instruction, pc, jump, tracing)
-                                            .map_err(|error| *error)?
-                                        {
-                                            None => continue 'activations,
-                                            Some(exit) => return Ok(exit),
-                                        },
-                                    }
-                                }};
-                            }
-                            if (direct_calls && !HOOKED && !RECORD) || counted_calls {
-                                if opcode_byte(instruction) == op::CALL {
-                                    if let Some(callee) = closure_handle(&registers[a])
-                                        && self.plan_callee != callee.native_identity() as u32
-                                    {
-                                        plain_call!(
-                                            callee,
-                                            instruction.a(),
-                                            instruction.c(),
-                                            a + 1,
-                                            usize::from(instruction.b()),
-                                            true
-                                        );
-                                    }
-                                } else if let Some(callee) =
-                                    closure_handle(&registers[usize::from(instruction.b())])
-                                    && self.plan_callee != callee.native_identity() as u32
-                                {
-                                    plain_call!(
-                                        callee,
-                                        instruction.a(),
-                                        1,
-                                        usize::from(instruction.c()),
-                                        1,
-                                        false
-                                    );
-                                }
-                            }
-                            let function = if opcode_byte(instruction) == op::CALL {
-                                a
-                            } else {
-                                usize::from(instruction.b())
-                            };
-                            // `tostring` and a literal `string.gsub` run in
-                            // place with the natives.
-                            let native = matches!(
-                                registers[function],
-                                Value::NativeFunction(_)
-                                    | Value::BuiltinFunction(
-                                        BuiltinFunction::ToString
-                                            | BuiltinFunction::StringGsub
-                                            | BuiltinFunction::Pairs
-                                            | BuiltinFunction::IPairs
-                                            | BuiltinFunction::Next
-                                    )
-                            );
-                            // A native runs in place: it needs no frame views,
-                            // so the loop's state stays in machine registers.
-                            if native {
-                                // A host callback with a fixed result count
-                                // runs here, with the loop's state stored for
-                                // it and nothing bound again afterwards: the
-                                // stack is parked where it stands while the
-                                // callback runs (see `call_host_in_registers`),
-                                // so the record, the window and the code this
-                                // loop holds are the ones it comes back to.
-                                // Leaving for `native_call_activation` cost a
-                                // declined window call and a pass of the
-                                // activation prologue per call.
-                                if !HOOKED
-                                    && !RECORD
-                                    && let Value::NativeFunction(host) = registers[function]
-                                    && (instruction.c() != 0
-                                        || opcode_byte(instruction) != op::CALL)
-                                    && self.host_call_in_fast_loop(
-                                        host,
-                                        if opcode_byte(instruction) == op::CALL {
-                                            usize::from(instruction.b())
-                                        } else {
-                                            1
-                                        },
-                                    )
-                                {
-                                    store_state!();
-                                    match self.host_call_activation(stack, instruction, host)? {
-                                        None => {
-                                            pc = next;
-                                            continue;
-                                        }
-                                        Some(exit) => return Ok(exit),
-                                    }
-                                }
-                                let window = (running!().top - running!().base) as usize;
-                                // A call whose results are open, of a native
-                                // that returns one value, leaves it as the
-                                // open results without the general path
-                                // (`call_native_in_window` declines it).
-                                let step = if !HOOKED
-                                    && !RECORD
-                                    && instruction.c() == 0
-                                    && opcode_byte(instruction) == op::CALL
-                                {
-                                    self.open_native_in_window(
-                                        registers,
-                                        frame!(),
-                                        instruction,
-                                        chunk.code.get(next).copied(),
-                                        window,
-                                    )
-                                } else {
-                                    self.call_native_in_window(
-                                        registers,
-                                        instruction,
-                                        window,
-                                        stack.len(),
-                                        false,
-                                    )
-                                };
-                                match step {
-                                    Ok(NativeStep::Declined) => {}
-                                    Ok(NativeStep::Done) => {
-                                        pc = next;
-                                        if self.interrupt_pending() {
-                                            // Past the call: the next
-                                            // instruction is not counted yet.
-                                            store_state!();
-                                            return Ok(FastExit::Fallback);
-                                        }
-                                        continue;
-                                    }
-                                    Ok(NativeStep::Safepoint) => {
-                                        pc = next;
-                                        exit!(FastExit::Safepoint);
-                                    }
-                                    Ok(NativeStep::Backedge) => {
-                                        pc = next;
-                                        exit!(FastExit::Backedge);
-                                    }
-                                    Ok(NativeStep::Hooked(native, argument_count)) => {
-                                        pc = next;
-                                        store_state!();
-                                        if let Some(exit) =
-                                            self.native_hooked(stack, native, argument_count)?
-                                        {
-                                            return Ok(exit);
-                                        }
-                                        continue 'activations;
-                                    }
-                                    Ok(NativeStep::Fused) => {
-                                        pc = next + 1;
-                                        if self.interrupt_pending() {
-                                            store_state!();
-                                            return Ok(FastExit::Fallback);
-                                        }
-                                        continue;
-                                    }
-                                    Ok(NativeStep::FusedExit(backedge)) => {
-                                        pc = next + 1;
-                                        exit!(if backedge {
-                                            FastExit::Backedge
-                                        } else {
-                                            FastExit::Safepoint
-                                        });
-                                    }
-                                    Err(error) => {
-                                        // A fused pair's error belongs to its
-                                        // second call.
-                                        pc = next + usize::from(std::mem::take(
-                                            &mut self.fused_open_error,
-                                        ));
-                                        store_state!();
-                                        return Err(self.native_error(
-                                            &stack[stack.len() - 1],
-                                            stack.len().checked_sub(2).map(|i| &stack[i]),
-                                            error,
-                                        ));
-                                    }
-                                }
-                            }
-                            mark_fetched!();
-                            store_state!();
-                            #[cfg(feature = "op-stats")]
-                            if let Value::Closure(closure) = registers[function] {
-                                crate::vm::op_stats::closure_call(
-                                    &self.runtime,
-                                    &running!().chunk.as_arc(),
-                                    pc,
-                                    instruction,
-                                    &registers[..],
-                                    stack.open_top() > 0,
-                                    closure,
-                                );
-                            }
-                            // A table or userdata goes the same way, for the
-                            // plain `__call` closure its metatable may hold.
-                            if DIRECT
-                                && matches!(
-                                    registers[function],
-                                    Value::Closure(_) | Value::Table(_) | Value::Userdata(_)
-                                )
-                            {
-                                match self
-                                    .call_closure_general(stack, instruction)
-                                    .map_err(|error| *error)?
-                                {
-                                    None => continue 'activations,
-                                    Some(exit) => return Ok(exit),
-                                }
-                            }
-                            if tracing && matches!(registers[function], Value::Closure(_)) {
-                                match self.call_closure::<true>(stack, instruction)? {
-                                    None => continue 'activations,
-                                    Some(exit) => return Ok(exit),
-                                }
-                            }
-                            break (instruction, native);
-                        }
+                        op::CALL => call_arm!(false),
+                        op::CALL_ONE => call_arm!(true),
                         // The iterator call of a generic `for` leaves for
                         // `for_in_call_activation`, which keeps its code out
                         // of this loop and the `Call` arm free of its test.
