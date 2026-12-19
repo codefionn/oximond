@@ -670,29 +670,318 @@ impl std::hash::Hasher for AddressHasher {
 }
 /// A hash map keyed by addresses or precomputed hashes (see [`AddressHasher`]).
 type AddressMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<AddressHasher>>;
+/// Contiguous C value stack with direct `base`, `top`, `end`, `buf` pointers.
+/// Placed at the start of [`lua_State`] so hot operations (`peek`, `top_value`,
+/// `spare_slot`, `lua_gettop`, `lua_settop`) read a single cache line with no
+/// `Vec` length/capacity indirection.
+#[repr(C)]
+struct CStack {
+    base: *mut Value,
+    top: *mut Value,
+    end: *mut Value,
+    buf: *mut Value,
+}
+
+impl CStack {
+    #[inline]
+    fn new() -> Self {
+        let p = std::ptr::NonNull::<Value>::dangling().as_ptr();
+        Self {
+            base: p,
+            top: p,
+            end: p,
+            buf: p,
+        }
+    }
+
+    #[inline]
+    fn from_vec(mut v: Vec<Value>) -> Self {
+        let len = v.len();
+        let cap = v.capacity();
+        if cap == 0 {
+            return Self::new();
+        }
+        let ptr = v.as_mut_ptr();
+        std::mem::forget(v);
+        // SAFETY: `len <= cap` inside the Vec's allocation.
+        unsafe {
+            Self {
+                base: ptr,
+                top: ptr.add(len),
+                end: ptr.add(cap),
+                buf: ptr,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn len(&self) -> usize {
+        self.top.offset_from(self.buf) as usize
+    }
+
+    #[inline(always)]
+    unsafe fn cap(&self) -> usize {
+        self.end.offset_from(self.buf) as usize
+    }
+
+    #[inline(always)]
+    unsafe fn base_offset(&self) -> usize {
+        self.base.offset_from(self.buf) as usize
+    }
+
+    #[inline(always)]
+    unsafe fn frame_len(&self) -> usize {
+        self.top.offset_from(self.base) as usize
+    }
+
+    #[inline(always)]
+    unsafe fn spare_capacity(&self) -> usize {
+        self.end.offset_from(self.top) as usize
+    }
+
+    #[inline(always)]
+    unsafe fn as_slice(&self) -> &[Value] {
+        std::slice::from_raw_parts(self.buf, self.len())
+    }
+
+    #[inline(always)]
+    unsafe fn as_mut_slice(&mut self) -> &mut [Value] {
+        std::slice::from_raw_parts_mut(self.buf, self.len())
+    }
+
+    #[inline(always)]
+    unsafe fn frame_slice(&self) -> &[Value] {
+        std::slice::from_raw_parts(self.base, self.frame_len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn grow_by(&mut self, additional: usize) {
+        let base_off = self.base_offset();
+        let len = self.len();
+        let cap = self.cap();
+        let mut vec = if cap == 0 {
+            Vec::new()
+        } else {
+            Vec::from_raw_parts(self.buf, len, cap)
+        };
+        vec.reserve(additional);
+        let new_cap = vec.capacity();
+        let new_ptr = vec.as_mut_ptr();
+        std::mem::forget(vec);
+        self.buf = new_ptr;
+        self.base = new_ptr.add(base_off);
+        self.top = new_ptr.add(len);
+        self.end = new_ptr.add(new_cap);
+    }
+
+    #[inline(always)]
+    unsafe fn reserve(&mut self, additional: usize) {
+        if self.spare_capacity() < additional {
+            self.grow_by(additional);
+        }
+    }
+
+    unsafe fn try_reserve(&mut self, additional: usize) -> bool {
+        if self.spare_capacity() >= additional {
+            return true;
+        }
+        let base_off = self.base_offset();
+        let len = self.len();
+        let cap = self.cap();
+        let mut vec = if cap == 0 {
+            Vec::new()
+        } else {
+            Vec::from_raw_parts(self.buf, len, cap)
+        };
+        let ok = vec.try_reserve(additional).is_ok();
+        let new_cap = vec.capacity();
+        let new_ptr = if new_cap == 0 {
+            std::ptr::NonNull::<Value>::dangling().as_ptr()
+        } else {
+            vec.as_mut_ptr()
+        };
+        std::mem::forget(vec);
+        self.buf = new_ptr;
+        self.base = new_ptr.add(base_off);
+        self.top = new_ptr.add(len);
+        self.end = new_ptr.add(new_cap);
+        ok
+    }
+
+    #[inline(always)]
+    unsafe fn push(&mut self, value: Value) {
+        if self.top == self.end {
+            self.grow_by(1);
+        }
+        self.top.write(value);
+        self.top = self.top.add(1);
+    }
+
+    #[inline(always)]
+    unsafe fn pop_frame(&mut self) -> Option<Value> {
+        if self.top > self.base {
+            self.top = self.top.sub(1);
+            Some(self.top.read())
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn truncate_fast(&mut self, new_len: usize) {
+        let target = self.buf.add(new_len);
+        if self.top > target {
+            let mut p = target;
+            while p < self.top {
+                if matches!(*p, Value::String(_)) {
+                    self.truncate_slow(new_len);
+                    return;
+                }
+                p = p.add(1);
+            }
+            self.top = target;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn truncate_slow(&mut self, new_len: usize) {
+        self.truncate(new_len);
+    }
+
+    unsafe fn truncate(&mut self, new_len: usize) {
+        let len = self.len();
+        if new_len < len {
+            let target = self.buf.add(new_len);
+            let old_top = self.top;
+            self.top = target;
+            let mut p = target;
+            while p < old_top {
+                ptr::drop_in_place(p);
+                p = p.add(1);
+            }
+        }
+    }
+
+    unsafe fn resize(&mut self, new_len: usize, value: Value) {
+        let len = self.len();
+        if new_len <= len {
+            self.truncate(new_len);
+        } else {
+            let extra = new_len - len;
+            self.reserve(extra);
+            for i in 0..extra {
+                self.top.add(i).write(value.clone());
+            }
+            self.top = self.top.add(extra);
+        }
+    }
+
+    #[allow(dead_code)]
+    unsafe fn extend_from_slice(&mut self, slice: &[Value]) {
+        if slice.is_empty() {
+            return;
+        }
+        self.reserve(slice.len());
+        let dst = self.top;
+        for (i, v) in slice.iter().enumerate() {
+            if matches!(v, Value::String(_)) {
+                dst.add(i).write(v.clone());
+            } else {
+                dst.add(i).write(ptr::read(v));
+            }
+        }
+        self.top = dst.add(slice.len());
+    }
+
+    unsafe fn extend_from_vec(&mut self, mut values: Vec<Value>) {
+        if values.is_empty() {
+            return;
+        }
+        let n = values.len();
+        self.reserve(n);
+        ptr::copy_nonoverlapping(values.as_ptr(), self.top, n);
+        values.set_len(0);
+        self.top = self.top.add(n);
+    }
+
+    unsafe fn split_off(&mut self, at: usize) -> Vec<Value> {
+        let len = self.len();
+        let count = len - at;
+        let mut out = Vec::with_capacity(count);
+        ptr::copy_nonoverlapping(self.buf.add(at), out.as_mut_ptr(), count);
+        out.set_len(count);
+        self.top = self.buf.add(at);
+        out
+    }
+
+    unsafe fn remove(&mut self, index: usize) -> Value {
+        let len = self.len();
+        let ptr = self.buf.add(index);
+        let value = ptr.read();
+        ptr::copy(ptr.add(1), ptr, len - index - 1);
+        self.top = self.top.sub(1);
+        value
+    }
+
+    unsafe fn insert(&mut self, index: usize, value: Value) {
+        self.reserve(1);
+        let len = self.len();
+        let ptr = self.buf.add(index);
+        ptr::copy(ptr, ptr.add(1), len - index);
+        ptr.write(value);
+        self.top = self.top.add(1);
+    }
+
+    unsafe fn clear(&mut self) {
+        self.truncate(0);
+        self.base = self.buf;
+    }
+}
+
+impl Drop for CStack {
+    fn drop(&mut self) {
+        unsafe {
+            let cap = self.cap();
+            if cap != 0 {
+                let len = self.len();
+                drop(Vec::from_raw_parts(self.buf, len, cap));
+            }
+        }
+    }
+}
+
 /// Opaque to C. Each state is used by one host thread at a time, just like Lua.
-/// `vm` is reborrowed during callbacks; no State reference survives a C call.
+/// `vm` and `runtime` are cached per `lua_State` and reborrowed during callbacks;
+/// no State reference survives a C call. Hot pointers sit in the first 64-byte
+/// cache line.
+#[repr(C)]
 pub struct lua_State {
-    _owned_vm: Option<Box<Vm>>,
+    /// Active value stack window (32 bytes: `base`, `top`, `end`, `buf`).
+    stack: CStack,
+    /// Direct cached pointer to the family's VM (refreshed on callback entry if moved).
     vm: *mut Vm,
+    /// Direct cached pointer to `(*vm).runtime_mut()`.
+    runtime: *mut Runtime,
     /// The main state of the family. A main state points to itself
     /// ([`allocate_state`] sets it), so [`shared`] is one load.
     main: *mut lua_State,
-    threads: BTreeMap<ThreadHandle, ThreadState>,
-    status: c_int,
-    entry_pending: bool,
+    /// Cached registry table handle so `LUA_REGISTRYINDEX` needs no chase.
+    registry: TableHandle,
+    /// Direct pointer to the family's fixed-size `key_cache` array once allocated.
+    key_cache_ptr: *const Option<(usize, LuaString)>,
     /// The tag `lua_pushinteger` gives an integer: [`INTEGER_TAG`] when the
-    /// runtime has `tagged_integers`, else [`NUMBER_TAG`]. Copied at creation
-    /// (the profile never changes afterwards), so the push does not chase
-    /// `main`, `vm` and the runtime for it, and kept as the tag itself, so
-    /// the push stores it as it is and tests it once for the payload.
+    /// runtime has `tagged_integers`, else [`NUMBER_TAG`].
     integer_tag: u8,
-    stack: Vec<Value>,
-    /// Start index of the active C frame's window in `stack` (`0` at top level).
-    base: usize,
+    entry_pending: bool,
+    in_hook: bool,
     /// Number of active nested C frames (enforces the 200-frame C stack limit).
     call_depth: u16,
+    status: c_int,
     current: Option<usize>,
+    _owned_vm: Option<Box<Vm>>,
+    threads: BTreeMap<ThreadHandle, ThreadState>,
     pending_continuation: Option<Value>,
     #[allow(dead_code)]
     context: (c_int, KContext),
@@ -720,7 +1009,6 @@ pub struct lua_State {
     panic: Option<CFunction>,
     hook: Option<Hook>,
     hook_value: Option<Value>,
-    in_hook: bool,
     hook_mask: c_int,
     hook_count: c_int,
     allocator: Option<Alloc>,
@@ -859,18 +1147,24 @@ impl NativeLua {
         let vm = lua.vm_mut();
         let thread = vm.runtime_mut().create_thread()?;
         let owned_tagged = vm.runtime().tagged_integers();
+        let registry = vm.runtime().registry();
+        let vm_ptr = ptr::from_mut(vm);
+        let runtime_ptr = ptr::from_mut(vm.runtime_mut());
         let l = allocate_state(lua_State {
-            _owned_vm: None,
-            vm,
+            stack: CStack::new(),
+            vm: vm_ptr,
+            runtime: runtime_ptr,
             main: ptr::null_mut(),
-            threads: BTreeMap::new(),
-            status: 0,
-            entry_pending: false,
+            registry,
+            key_cache_ptr: ptr::null(),
             integer_tag: integer_tag(owned_tagged),
-            stack: Vec::new(),
-            base: 0,
+            entry_pending: false,
+            in_hook: false,
             call_depth: 0,
+            status: 0,
             current: None,
+            _owned_vm: None,
+            threads: BTreeMap::new(),
             pending_continuation: None,
             context: (0, 0),
             close_slots: Vec::new(),
@@ -887,7 +1181,6 @@ impl NativeLua {
             panic: None,
             hook: None,
             hook_value: None,
-            in_hook: false,
             hook_mask: 0,
             hook_count: 0,
             allocator: Some(default_allocator),
@@ -1044,17 +1337,21 @@ unsafe fn thread_environment(l: *mut lua_State) -> TableHandle {
 ///
 /// `l` must be a live `lua_State` and its family's `vm` pointer must address a live `Vm`.
 /// No other borrow of that `Vm` may be alive when this is called.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 unsafe fn vm<'a>(l: *mut lua_State) -> &'a mut Vm {
-    &mut *shared(l).vm
+    &mut *(*l).vm
 }
-/// Reborrows the runtime of the VM attached to `l`'s family.
+/// Reborrows the runtime of the VM attached to `l`'s family directly from `l`'s cache.
 ///
 /// # Safety
 ///
-/// `l` must be a live `lua_State` whose family's `vm` pointer addresses a live `Vm`.
+/// `l` must be a live `lua_State` whose `runtime` pointer addresses a live `Runtime`.
 /// No other borrow of the VM or its runtime may be alive when this is called.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 unsafe fn rt<'a>(l: *mut lua_State) -> &'a mut Runtime {
-    vm(l).runtime_mut()
+    &mut *(*l).runtime
 }
 /// Registers `l`'s thread as the VM's main thread and seeds the registry entries the C API reads.
 ///
@@ -1100,8 +1397,8 @@ unsafe fn root_main_thread(l: *mut lua_State) {
 /// `l` must be a live `lua_State` whose stack nothing else mutably borrows.
 /// `index` must be a positive or negative stack index; pseudo-indices yield `None`.
 unsafe fn slot(l: *mut lua_State, index: c_int) -> Option<usize> {
-    let base = (*l).base;
-    let len = (*l).stack.len() - base;
+    let base = (*l).stack.base_offset();
+    let len = (*l).stack.frame_len();
     let offset = if index > 0 {
         index as isize - 1
     } else if index > REGISTRY {
@@ -1121,31 +1418,27 @@ unsafe fn slot(l: *mut lua_State, index: c_int) -> Option<usize> {
 ///
 /// `l` must be a live `lua_State` whose stack nothing else mutably borrows.
 /// The reference must be dropped before the next push, pop, or call into the VM.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 unsafe fn peek<'a>(l: *mut lua_State, index: c_int) -> Option<&'a Value> {
-    let stack = &(*l).stack;
-    let base = (*l).base;
-    let len = stack.len() - base;
-    let offset = if index > 0 {
-        let offset = index as usize - 1;
-        if offset >= len {
+    let base = (*l).stack.base;
+    let top = (*l).stack.top;
+    let span = (top as usize).wrapping_sub(base as usize);
+    if index > 0 {
+        let byte_off = (index as usize - 1).wrapping_mul(std::mem::size_of::<Value>());
+        if byte_off >= span {
             return None;
         }
-        offset
+        Some(&*base.byte_add(byte_off))
     } else if index > REGISTRY {
-        // The length plus a negative index, as unsigned words: the sum
-        // carries out exactly when it is not negative, that is when the
-        // index reaches no further down than the bottom, so the carry
-        // is the whole bound check.
-        let (offset, inside) = len.overflowing_add(index as isize as usize);
-        if !inside {
+        let neg_bytes = (-(index as isize) as usize).wrapping_mul(std::mem::size_of::<Value>());
+        if neg_bytes > span {
             return None;
         }
-        offset
+        Some(&*top.byte_sub(neg_bytes))
     } else {
-        return None;
-    };
-    Some(&*stack.as_ptr().add(base + offset))
+        None
+    }
 }
 /// [`peek`] at index -1: the value on top, if any.
 ///
@@ -1155,12 +1448,12 @@ unsafe fn peek<'a>(l: *mut lua_State, index: c_int) -> Option<&'a Value> {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn top_value<'a>(l: *mut lua_State) -> Option<&'a Value> {
-    let stack = &(*l).stack;
-    let len = stack.len();
-    if len <= (*l).base {
-        return None;
+    let top = (*l).stack.top;
+    if top > (*l).stack.base {
+        Some(&*top.sub(1))
+    } else {
+        None
     }
-    Some(&*stack.as_ptr().add(len - 1))
 }
 /// Clones the value a stack, upvalue, or pseudo-index refers to.
 ///
@@ -1174,7 +1467,7 @@ unsafe fn value(l: *mut lua_State, index: c_int) -> Option<Value> {
     // Most indices name a stack slot: one bound check and a clone. Hosts
     // read the registry often enough to keep it off the slow path too.
     if index == REGISTRY {
-        return Some(Value::Table(rt(l).registry()));
+        return Some(Value::Table((*l).registry));
     }
     if let Some(value) = peek(l, index) {
         return Some(value.clone());
@@ -1189,7 +1482,7 @@ unsafe fn value(l: *mut lua_State, index: c_int) -> Option<Value> {
 #[inline(never)]
 unsafe fn value_slow(l: *mut lua_State, index: c_int) -> Option<Value> {
     match index {
-        REGISTRY => Some(Value::Table(rt(l).registry())),
+        REGISTRY => Some(Value::Table((*l).registry)),
         GLOBALS if !MODERN => Some(Value::Table(thread_environment(l))),
         ENVIRON if !MODERN => Some(Value::Table(environment(l))),
         n if n < UPVALUES => {
@@ -1200,7 +1493,7 @@ unsafe fn value_slow(l: *mut lua_State, index: c_int) -> Option<Value> {
                 .table_get(table, &Value::Number(f64::from(UPVALUES - n)))
                 .ok()
         }
-        _ => slot(l, index).map(|i| state(l).stack[i].clone()),
+        _ => slot(l, index).map(|i| (*(*l).stack.buf.add(i)).clone()),
     }
 }
 /// The environment of the C closure running on `l`, or the thread environment outside one.
@@ -1222,14 +1515,7 @@ unsafe fn environment(l: *mut lua_State) -> TableHandle {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn push(l: *mut lua_State, value: Value) {
-    let stack = &mut state(l).stack;
-    let len = stack.len();
-    if len == stack.capacity() {
-        grow_stack(stack);
-    }
-    // SAFETY: `grow_stack` left room for one more slot, and the slot is past the length.
-    stack.as_mut_ptr().add(len).write(value);
-    stack.set_len(len + 1);
+    (*l).stack.push(value);
 }
 /// The free slot past the top of `l`'s stack, if its buffer has one. Hot
 /// pushes write through it and hand a full stack to an out-of-line path
@@ -1244,9 +1530,8 @@ unsafe fn push(l: *mut lua_State, value: Value) {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn spare_slot(l: *mut lua_State) -> Option<*mut Value> {
-    let stack = &mut state(l).stack;
-    let len = stack.len();
-    (len != stack.capacity()).then(|| stack.as_mut_ptr().add(len))
+    let top = (*l).stack.top;
+    (top != (*l).stack.end).then_some(top)
 }
 /// Raises the length of `l`'s stack by one after a write through [`spare_slot`].
 ///
@@ -1256,8 +1541,7 @@ unsafe fn spare_slot(l: *mut lua_State) -> Option<*mut Value> {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn commit_slot(l: *mut lua_State) {
-    let stack = &mut state(l).stack;
-    stack.set_len(stack.len() + 1);
+    (*l).stack.top = (*l).stack.top.add(1);
 }
 /// Copies an integer or a number into `to` as its tag byte and its payload
 /// word: one test of the tag covers both kinds, and the copy stays two
@@ -1289,13 +1573,6 @@ unsafe fn copy_number_words(to: *mut Value, from: &Value) {
 unsafe fn push_cold(l: *mut lua_State, value: Value) {
     push(l, value);
 }
-/// Makes room for one more value on a full stack. Pushes inline a capacity compare
-/// and call this out of line, so the common push is a slot write and a length bump.
-#[cold]
-#[inline(never)]
-fn grow_stack(stack: &mut Vec<Value>) {
-    stack.reserve(1);
-}
 /// Pops the top value of `l`'s stack when it is a plain number or integer, without the
 /// drop loop `Vec::truncate` runs. Other values are left alone and `None` is returned.
 ///
@@ -1305,19 +1582,19 @@ fn grow_stack(stack: &mut Vec<Value>) {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn pop_number(l: *mut lua_State) -> Option<Value> {
-    let stack = &mut state(l).stack;
-    let len = stack.len();
-    if len <= (*l).base {
+    let top = (*l).stack.top;
+    if top <= (*l).stack.base {
         return None;
     }
-    match &*stack.as_ptr().add(len - 1) {
+    let below = top.sub(1);
+    match &*below {
         &Value::Number(x) => {
             // SAFETY: the slot holds a number, which owns nothing to drop.
-            stack.set_len(len - 1);
+            (*l).stack.top = below;
             Some(Value::Number(x))
         }
         &Value::Integer(x) => {
-            stack.set_len(len - 1);
+            (*l).stack.top = below;
             Some(Value::Integer(x))
         }
         _ => None,
@@ -1328,40 +1605,10 @@ unsafe fn pop_number(l: *mut lua_State) -> Option<Value> {
 /// # Safety
 ///
 /// `l` must be a live `lua_State` and nothing else may borrow its stack vector across the pop.
-unsafe fn pop(l: *mut lua_State) -> Value {
-    let s = state(l);
-    if s.stack.len() > s.base {
-        s.stack.pop().unwrap_or(Value::Nil)
-    } else {
-        Value::Nil
-    }
-}
-/// Truncates `stack` to `new_len`, skipping `Drop` when no string sits in `new_len..`.
-///
-/// # Safety
-///
-/// `new_len` must be `<= stack.len()`.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-unsafe fn truncate_stack_fast(stack: &mut Vec<Value>, new_len: usize) {
-    let len = stack.len();
-    if len > new_len {
-        let ptr = stack.as_ptr();
-        let mut i = new_len;
-        while i < len {
-            if matches!(*ptr.add(i), Value::String(_)) {
-                truncate_stack_slow(stack, new_len);
-                return;
-            }
-            i += 1;
-        }
-        stack.set_len(new_len);
-    }
-}
-#[cold]
-#[inline(never)]
-fn truncate_stack_slow(stack: &mut Vec<Value>, new_len: usize) {
-    stack.truncate(new_len);
+unsafe fn pop(l: *mut lua_State) -> Value {
+    (*l).stack.pop_frame().unwrap_or(Value::Nil)
 }
 /// Drops `values` in place, skipping `Drop` when none is a string.
 ///
@@ -1401,7 +1648,7 @@ unsafe fn replace_value(l: *mut lua_State, index: c_int, v: Value) {
             let _ = vm(l).set_thread_environment_for(thread, table);
         }
     } else if let Some(i) = slot(l, index) {
-        state(l).stack[i] = v;
+        *(*l).stack.buf.add(i) = v;
     }
 }
 /// Reclaims collected native storage and drops the wrappers of dead threads
@@ -1421,7 +1668,7 @@ unsafe fn sync_roots(l: *mut lua_State) {
     // in a family without coroutines: three compares, with the work out of
     // line, since every call into a C function and out of one comes here.
     let main = main_state(l);
-    let runtime = (*(*main).vm).runtime();
+    let runtime = &*(*l).runtime;
     if runtime.gc_freed_userdata() != (*main).last_freed_userdata
         || runtime.gc_collection_epoch() != (*main).last_gc_epoch
         || !(*main).threads.is_empty()
@@ -1484,7 +1731,7 @@ fn refresh_host_roots(runtime: &mut Runtime, token: usize) {
 /// `l` must be a live `lua_State` of the family whose VM owns `runtime`.
 unsafe fn set_thread_roots(runtime: &mut Runtime, l: *mut lua_State) {
     let mut roots = GcRootBuilder::new();
-    roots.values(&(*l).stack);
+    roots.values((*l).stack.as_slice());
     // The VM roots each C closure's mutable capture table. Its environment
     // lives in that table too, so callbacks need only refresh their stacks.
     if (*l).main == l {
@@ -1511,22 +1758,32 @@ unsafe fn thread_state(l: *mut lua_State, thread: ThreadHandle) -> *mut lua_Stat
         return ptr::null_mut();
     }
     let entry = vm(l).host_coroutine_entry(thread).ok().flatten();
-    let vm = shared(l).vm;
+    let entry_pending = entry.is_some();
+    let vm_ptr = (*main).vm;
+    let runtime_ptr = (*main).runtime;
     if let Some(child) = shared(l).threads.get(&thread) {
-        return child.0;
+        let child_ptr = child.0;
+        if (*child_ptr).vm != vm_ptr {
+            (*child_ptr).vm = vm_ptr;
+            (*child_ptr).runtime = runtime_ptr;
+        }
+        return child_ptr;
     }
     let child = allocate_state(lua_State {
-        _owned_vm: None,
-        vm,
+        stack: CStack::from_vec(entry.into_iter().collect()),
+        vm: vm_ptr,
+        runtime: runtime_ptr,
         main,
-        threads: BTreeMap::new(),
-        status: 0,
-        entry_pending: entry.is_some(),
+        registry: (*main).registry,
+        key_cache_ptr: (*main).key_cache_ptr,
         integer_tag: (*main).integer_tag,
-        stack: entry.into_iter().collect(),
-        base: 0,
+        entry_pending,
+        in_hook: false,
         call_depth: 0,
+        status: 0,
         current: None,
+        _owned_vm: None,
+        threads: BTreeMap::new(),
         pending_continuation: None,
         context: (0, 0),
         close_slots: Vec::new(),
@@ -1543,7 +1800,6 @@ unsafe fn thread_state(l: *mut lua_State, thread: ThreadHandle) -> *mut lua_Stat
         panic: None,
         hook: (*main).hook,
         hook_value: None,
-        in_hook: false,
         hook_mask: 0,
         hook_count: 0,
         allocator: (*main).allocator,
@@ -1699,23 +1955,25 @@ const KEY_CACHE_MAX_LEN: usize = 40;
 unsafe fn cached_key<'a>(l: *mut lua_State, s: *const c_char) -> Option<&'a LuaString> {
     let address = s as usize;
     let pair = (((address >> 3) ^ (address >> 9)) & (KEY_CACHE_SLOTS / 2 - 1)) * 2;
-    let cache = &shared(l).key_cache;
-    for slot in [pair, pair + 1] {
-        if let Some(Some((held, string))) = cache.get(slot)
-            && *held == address
-        {
-            let stored = string.as_bytes();
-            // The stored text has no NUL, so the scan stops at the terminator
-            // of `s` at the latest and never reads past it.
-            let mut same = true;
-            for (i, &byte) in stored.iter().enumerate() {
-                if *s.add(i).cast::<u8>() != byte {
-                    same = false;
-                    break;
+    let cache = (*l).key_cache_ptr;
+    if !cache.is_null() {
+        for slot in [pair, pair + 1] {
+            if let Some((held, string)) = &*cache.add(slot)
+                && *held == address
+            {
+                let stored = string.as_bytes();
+                // The stored text has no NUL, so the scan stops at the terminator
+                // of `s` at the latest and never reads past it.
+                let mut same = true;
+                for (i, &byte) in stored.iter().enumerate() {
+                    if *s.add(i).cast::<u8>() != byte {
+                        same = false;
+                        break;
+                    }
                 }
-            }
-            if same && *s.add(stored.len()) == 0 {
-                return Some(string);
+                if same && *s.add(stored.len()) == 0 {
+                    return Some(string);
+                }
             }
         }
     }
@@ -1739,10 +1997,13 @@ unsafe fn cached_key_miss<'a>(
     if text.len() > KEY_CACHE_MAX_LEN {
         return None;
     }
-    let cache = &mut shared(l).key_cache;
+    let main = main_state(l);
+    let cache = &mut (*main).key_cache;
     if cache.is_empty() {
         cache.resize(KEY_CACHE_SLOTS, None);
+        (*main).key_cache_ptr = cache.as_ptr();
     }
+    (*l).key_cache_ptr = (*main).key_cache_ptr;
     let address = s as usize;
     // A slot whose address matches but whose text changed is replaced where
     // it stands, so one address never sits in both slots.
@@ -1995,17 +2256,40 @@ fn host_call_with<T>(
         let function = (*closure).function;
         let index = (*closure).index;
         let old_vm = (*main).vm;
-        (*main).vm = vm_ref;
+        let old_rt = (*main).runtime;
+        let vm_ptr = ptr::from_mut(vm_ref);
+        let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
+        let vm_moved = old_vm != vm_ptr;
+        if vm_moved {
+            (*main).vm = vm_ptr;
+            (*main).runtime = rt_ptr;
+        }
         let l = match vm_ref.current_coroutine() {
             Some(thread) => thread_state(main, thread),
             None => main,
         };
         if l.is_null() {
-            (*main).vm = old_vm;
+            if vm_moved {
+                (*main).vm = old_vm;
+                (*main).runtime = old_rt;
+            }
             return Err(RuntimeError::memory_error().into());
         }
+        let old_l_vm = (*l).vm;
+        let old_l_rt = (*l).runtime;
+        if old_l_vm != vm_ptr {
+            (*l).vm = vm_ptr;
+            (*l).runtime = rt_ptr;
+        }
         if (*l).call_depth >= 200 {
-            (*main).vm = old_vm;
+            if old_l_vm != vm_ptr {
+                (*l).vm = old_l_vm;
+                (*l).runtime = old_l_rt;
+            }
+            if vm_moved {
+                (*main).vm = old_vm;
+                (*main).runtime = old_rt;
+            }
             return Err(RuntimeError::message("C stack overflow").into());
         }
         (*l).call_depth += 1;
@@ -2021,18 +2305,17 @@ fn host_call_with<T>(
         } else {
             None
         };
-        let old_base = (*l).base;
+        let old_base_off = (*l).stack.base_offset();
         let old_len = (*l).stack.len();
-        (*l).base = old_len;
-        let stack = &mut (*l).stack;
+        (*l).stack.base = (*l).stack.top;
         // `LUA_MINSTACK` slots, which a C function may push without `lua_checkstack`.
-        if stack.capacity() - old_len < count + 20 {
-            stack.reserve(count + 20);
+        if (*l).stack.spare_capacity() < count + 20 {
+            (*l).stack.grow_by(count + 20);
         }
         // The arguments are read here and not again: `finish` may write
         // the results over them. Non-string values own nothing, so copy them
         // bitwise without running `Value::clone` dispatch per slot.
-        let dst = stack.as_mut_ptr().add(old_len);
+        let dst = (*l).stack.top;
         let src = std::slice::from_raw_parts(args, count);
         for (i, arg) in src.iter().enumerate() {
             if matches!(arg, Value::String(_)) {
@@ -2041,7 +2324,7 @@ fn host_call_with<T>(
                 dst.add(i).write(ptr::read(arg));
             }
         }
-        stack.set_len(old_len + count);
+        (*l).stack.top = dst.add(count);
         sync_roots(l);
         let mut count = 0;
         let mut status = oximond_invoke(l, function, &mut count);
@@ -2056,13 +2339,14 @@ fn host_call_with<T>(
                 status = error_status(l, failure);
             }
         }
-        let frame_len = (*l).stack.len() - old_len;
+        let frame_len = (*l).stack.frame_len();
         let result =
             if (status == 0 || status == 1) && count >= 0 && count as usize <= frame_len {
-                let first = (*l).stack.len() - count as usize;
+                let first_ptr = (*l).stack.top.sub(count as usize);
+                let results_slice = std::slice::from_raw_parts_mut(first_ptr, count as usize);
                 if status == 1 {
                     let mut values = vm_ref.runtime_mut().result_vec();
-                    values.extend_from_slice(&state(l).stack[first..]);
+                    values.extend_from_slice(results_slice);
                     match (*l).pending_continuation.take() {
                         Some(continuation) => {
                             Err(request_continuation(vm_ref, l, values, continuation))
@@ -2070,7 +2354,7 @@ fn host_call_with<T>(
                         None => Err(vm_ref.request_host_yield(values)),
                     }
                 } else {
-                    Ok(finish(vm_ref, &mut state(l).stack[first..]))
+                    Ok(finish(vm_ref, results_slice))
                 }
             } else {
                 let value = pop(l);
@@ -2084,8 +2368,8 @@ fn host_call_with<T>(
                 }
                 .into())
             };
-        truncate_stack_fast(&mut (*l).stack, old_len);
-        (*l).base = old_base;
+        (*l).stack.truncate_fast(old_len);
+        (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).call_depth -= 1;
         (*l).current = old_current;
         // What the callee left of its own goes; the caller's come back.
@@ -2099,7 +2383,14 @@ fn host_call_with<T>(
         // No `sync_roots` here: the storage a collection freed during the
         // call is reclaimed at the next entry into a C function or the VM
         // (`call`), which is before anything can ask for it.
-        (*main).vm = old_vm;
+        if old_l_vm != vm_ptr {
+            (*l).vm = old_l_vm;
+            (*l).runtime = old_l_rt;
+        }
+        if vm_moved {
+            (*main).vm = old_vm;
+            (*main).runtime = old_rt;
+        }
         result
     }
 }
@@ -2240,19 +2531,24 @@ unsafe fn new_state_with_profile(
         .runtime_mut()
         .set_global("_OXIMOND_VERSION", Value::from(env!("CARGO_PKG_VERSION")));
     let owned_tagged = owned_vm.runtime().tagged_integers();
-    let vm = ptr::from_mut(owned_vm.as_mut());
+    let registry = owned_vm.runtime().registry();
+    let vm_ptr = ptr::from_mut(owned_vm.as_mut());
+    let runtime_ptr = ptr::from_mut(owned_vm.runtime_mut());
     let l = allocate_state(lua_State {
-        _owned_vm: Some(owned_vm),
-        vm,
+        stack: CStack::new(),
+        vm: vm_ptr,
+        runtime: runtime_ptr,
         main: ptr::null_mut(),
-        threads: BTreeMap::new(),
-        status: 0,
-        entry_pending: false,
+        registry,
+        key_cache_ptr: ptr::null(),
         integer_tag: integer_tag(owned_tagged),
-        stack: Vec::new(),
-        base: 0,
+        entry_pending: false,
+        in_hook: false,
         call_depth: 0,
+        status: 0,
         current: None,
+        _owned_vm: Some(owned_vm),
+        threads: BTreeMap::new(),
         pending_continuation: None,
         context: (0, 0),
         close_slots: Vec::new(),
@@ -2269,7 +2565,6 @@ unsafe fn new_state_with_profile(
         panic: None,
         hook: None,
         hook_value: None,
-        in_hook: false,
         hook_mask: 0,
         hook_count: 0,
         allocator,
@@ -2454,7 +2749,7 @@ pub unsafe extern "C" fn lua_atpanic(l: *mut lua_State, f: Option<CFunction>) ->
 /// The count is stale as soon as anything is pushed or popped.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_gettop(l: *mut lua_State) -> c_int {
-    ((*l).stack.len() - (*l).base) as c_int
+    (*l).stack.frame_len() as c_int
 }
 /// Grows or shrinks `l`'s stack to `index`, padding with nil, like `lua_settop`.
 ///
@@ -2465,25 +2760,24 @@ pub unsafe extern "C" fn lua_gettop(l: *mut lua_State) -> c_int {
 #[unsafe(no_mangle)]
 #[cfg(not(any(feature = "lua54", feature = "lua55")))]
 pub unsafe extern "C" fn lua_settop(l: *mut lua_State, index: c_int) {
-    let base = (*l).base;
+    let top = (*l).stack.top;
     // `lua_pop(L, 1)` of anything but a string, which a host makes after
-    // almost every read: a length decrement.
-    if index == -2 {
-        let stack = &mut state(l).stack;
-        let len = stack.len();
-        if len > base && !matches!(*stack.as_ptr().add(len - 1), Value::String(_)) {
+    // almost every read: a pointer decrement.
+    if index == -2 && top > (*l).stack.base {
+        let below = top.sub(1);
+        if !matches!(*below, Value::String(_)) {
             // SAFETY: the value on top owns nothing to drop.
-            stack.set_len(len - 1);
+            (*l).stack.top = below;
             return;
         }
     }
     let size = if index >= 0 {
         index as isize
     } else {
-        ((*l).stack.len() - base) as isize + index as isize + 1
+        (*l).stack.frame_len() as isize + index as isize + 1
     };
     if size >= 0 {
-        resize_stack(l, base + size as usize);
+        resize_stack(l, (*l).stack.base_offset() + size as usize);
     }
 }
 /// Sets the length of `l`'s stack to `size`, padding with nil. A host pops
@@ -2498,11 +2792,11 @@ pub unsafe extern "C" fn lua_settop(l: *mut lua_State, index: c_int) {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn resize_stack(l: *mut lua_State, size: usize) {
-    let stack = &mut state(l).stack;
+    let target = (*l).stack.buf.add(size);
     // `lua_pop(L, 1)` of anything but a string: one tag test.
-    if size + 1 == stack.len() && !matches!(stack.last(), Some(Value::String(_))) {
-        // SAFETY: the value past `size` owns nothing to drop.
-        stack.set_len(size);
+    if target.add(1) == (*l).stack.top && !matches!(*target, Value::String(_)) {
+        // SAFETY: the value at `target` owns nothing to drop.
+        (*l).stack.top = target;
         return;
     }
     resize_stack_slow(l, size);
@@ -2515,13 +2809,11 @@ unsafe fn resize_stack(l: *mut lua_State, size: usize) {
 /// As for [`resize_stack`].
 #[inline(never)]
 unsafe extern "C" fn resize_stack_slow(l: *mut lua_State, size: usize) {
-    let stack = &mut state(l).stack;
-    if size < stack.len() && !stack[size..].iter().any(|v| matches!(v, Value::String(_))) {
-        // SAFETY: the values past `size` own nothing to drop.
-        unsafe { stack.set_len(size) };
+    if size < (*l).stack.len() {
+        (*l).stack.truncate_fast(size);
         return;
     }
-    stack.resize(size, Value::Nil);
+    (*l).stack.resize(size, Value::Nil);
 }
 /// Pushes a copy of the value at `index`.
 ///
@@ -2594,7 +2886,7 @@ pub unsafe extern "C" fn lua_replace(l: *mut lua_State, index: c_int) {
 /// `l` must be a live `lua_State` whose stack vector nothing else borrows.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_checkstack(l: *mut lua_State, n: c_int) -> c_int {
-    i32::from(n >= 0 && state(l).stack.try_reserve(n as usize).is_ok())
+    i32::from(n >= 0 && (*l).stack.try_reserve(n as usize))
 }
 /// Returns the type code of the value at `index`, or `LUA_TNONE`.
 ///
@@ -3328,11 +3620,13 @@ pub unsafe extern "C" fn lua_setuservalue(l: *mut lua_State, index: c_int) {
 /// `function` must uphold the C callback contract and stay callable from the VM for the closure's whole life.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_pushcclosure(l: *mut lua_State, function: CFunction, n: c_int) {
-    let base = (*l).base;
     let len = (*l).stack.len();
     let count = n.max(0) as usize;
-    assert!(count <= len - base, "invalid C closure upvalue count");
-    let captures = state(l).stack.split_off(len - count);
+    assert!(
+        count <= (*l).stack.frame_len(),
+        "invalid C closure upvalue count"
+    );
+    let captures = (*l).stack.split_off(len - count);
     let upvalues = rt(l).create_table().expect("upvalue table");
     for (i, v) in captures.iter().enumerate() {
         let _ = rt(l).table_set(upvalues, &Value::Number((i + 1) as f64), v.clone());
@@ -3521,10 +3815,10 @@ pub unsafe extern "C" fn lua_copy(l: *mut lua_State, from: c_int, to: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_rotate(l: *mut lua_State, index: c_int, count: c_int) {
     if let Some(index) = slot(l, index) {
-        let length = (*l).stack.len() - index;
+        let slice = &mut (*l).stack.as_mut_slice()[index..];
+        let length = slice.len();
         if length != 0 {
-            state(l).stack[index..]
-                .rotate_right(i64::from(count).rem_euclid(length as i64) as usize);
+            slice.rotate_right(i64::from(count).rem_euclid(length as i64) as usize);
         }
     }
 }
@@ -3800,16 +4094,15 @@ unsafe fn rawseti_fast(l: *mut lua_State, i: c_int, n: RawIndex) -> bool {
     let Some(table) = peek(l, i).and_then(Value::table_handle_word) else {
         return false;
     };
-    let stack = &mut state(l).stack;
     // `peek` found a value, so the stack is not empty.
-    let top = &*stack.as_ptr().add(stack.len() - 1);
+    let top_ptr = (*l).stack.top.sub(1);
     // SAFETY: the table is on a stack of this state, which the collector
     // roots (`refresh_host_roots`), so its handle names a live table.
-    if !rt(l).table_raw_store_scalar_live(table, n as i64, top) {
+    if !rt(l).table_raw_store_scalar_live(table, n as i64, &*top_ptr) {
         return false;
     }
     // SAFETY: the store took only a scalar, which owns nothing to drop.
-    stack.set_len(stack.len() - 1);
+    (*l).stack.top = top_ptr;
     true
 }
 /// [`lua_rawseti`] for a store its fast path declines.
@@ -3826,11 +4119,7 @@ unsafe extern "C" fn rawseti_slow(l: *mut lua_State, i: c_int, n: RawIndex) -> c
     let t = raw_table(l, i);
     // An append, as a host filling a fresh array makes.
     if let Some(table) = t {
-        let base = (*l).base;
-        let stack = &mut state(l).stack;
-        let len = stack.len();
-        if len > base
-            && let top = &*stack.as_ptr().add(len - 1)
+        if let Some(top) = top_value(l)
             && matches!(
                 top,
                 Value::Number(_) | Value::Integer(_) | Value::Boolean(_)
@@ -3838,7 +4127,7 @@ unsafe extern "C" fn rawseti_slow(l: *mut lua_State, i: c_int, n: RawIndex) -> c
             && rt(l).table_raw_set_integer_scalar(table, n as i64, top)
         {
             // SAFETY: the top is a scalar, which owns nothing to drop.
-            stack.set_len(len - 1);
+            (*l).stack.top = (*l).stack.top.sub(1);
             return 0;
         }
     }
@@ -4057,17 +4346,17 @@ pub unsafe extern "C" fn oxi_pcall(
     } else {
         None
     };
-    let base = (*l).base;
-    let len = (*l).stack.len();
-    if nargs < 0 || len - base < nargs as usize + 1 {
+    let frame_len = (*l).stack.frame_len();
+    if nargs < 0 || frame_len < nargs as usize + 1 {
         return failure(l, "invalid argument count");
     }
     let nargs_u = nargs as usize;
-    let start = len - nargs_u - 1;
+    let start_ptr = (*l).stack.top.sub(nargs_u + 1);
+    let start = start_ptr.offset_from((*l).stack.buf) as usize;
     // Fast C -> C path: when calling a C closure of this state on the main
     // thread with no hooks, run it directly on the shared stack window
     // `start + 1 .. len` with zero copies and no temporary CallStack.
-    if let Value::NativeFunction(handle) = *(*l).stack.as_ptr().add(start)
+    if let Value::NativeFunction(handle) = *start_ptr
         && vm(l).can_direct_c_call()
         && let Some((direct, token)) = vm(l).host_direct_info(handle)
         && std::ptr::fn_addr_eq(direct, host_call_direct as oximond::vm::HostDirectCallback)
@@ -4078,34 +4367,44 @@ pub unsafe extern "C" fn oxi_pcall(
         }
     }
     // Move `function` and up to 8 arguments onto the Rust stack without
-    // allocating a `Vec`, then run `call_value_to_host_buf` and drain the
-    // results back onto `(*l).stack` without allocating a result `Vec`.
+    // allocating a `Vec`, then run `call_value_to_host_buf` and move the
+    // results straight onto `(*l).stack` without allocating a result `Vec`.
     const INLINE_ARGS: usize = 8;
     let outcome = if nargs_u <= INLINE_ARGS {
         let mut buf: [std::mem::MaybeUninit<Value>; INLINE_ARGS] =
             [const { std::mem::MaybeUninit::uninit() }; INLINE_ARGS];
-        let stack = &mut (*l).stack;
-        let ptr = stack.as_mut_ptr();
-        let function = ptr.add(start).read();
+        let function = start_ptr.read();
         for (i, slot) in buf.iter_mut().enumerate().take(nargs_u) {
-            slot.write(ptr.add(start + 1 + i).read());
+            slot.write(start_ptr.add(1 + i).read());
         }
-        stack.set_len(start);
+        (*l).stack.top = start_ptr;
         sync_roots(l);
         let args_slice = std::slice::from_raw_parts(buf.as_ptr().cast::<Value>(), nargs_u);
         let res = vm(l).call_value_to_host_buf(function, args_slice);
         drop_slice_fast(buf.as_mut_ptr().cast::<Value>(), nargs_u);
         res
     } else {
-        let mut arguments = state(l).stack.split_off(start);
+        let mut arguments = (*l).stack.split_off(start);
         let function = arguments.remove(0);
         sync_roots(l);
         vm(l).call_value_to_host_buf(function, &arguments)
     };
     match outcome {
         Ok(()) => {
-            let wanted = (nresults >= 0).then_some(nresults as usize);
-            vm(l).drain_host_returned_into(&mut state(l).stack, wanted);
+            let count = vm(l).host_returned_len();
+            let wanted_count = if nresults >= 0 {
+                nresults as usize
+            } else {
+                count
+            };
+            if (*l).stack.spare_capacity() < wanted_count {
+                (*l).stack.grow_by(wanted_count);
+            }
+            let written = vm(l).move_host_returned_into(
+                (*l).stack.top,
+                (nresults >= 0).then_some(wanted_count),
+            );
+            (*l).stack.top = (*l).stack.top.add(written);
             0
         }
         Err(error) => pcall_error(l, error, handler),
@@ -4130,13 +4429,13 @@ unsafe fn pcall_direct_c(
 ) -> c_int {
     if (*l).call_depth >= 200 {
         let error = RuntimeError::message("C stack overflow").into();
-        truncate_stack_fast(&mut (*l).stack, start);
+        (*l).stack.truncate_fast(start);
         return pcall_error(l, error, handler);
     }
     let function = (*closure).function;
     let index = (*closure).index;
     (*l).call_depth += 1;
-    let old_base = (*l).base;
+    let old_base_off = (*l).stack.base_offset();
     let old_current = (*l).current.replace(index);
     let old_close = (!(*l).close_slots.is_empty()).then(|| std::mem::take(&mut (*l).close_slots));
     let old_pending = if (*l).pending_continuation.is_some() {
@@ -4145,10 +4444,9 @@ unsafe fn pcall_direct_c(
         None
     };
     let callee_base = start + 1;
-    (*l).base = callee_base;
-    let stack = &mut (*l).stack;
-    if stack.capacity() - stack.len() < 20 {
-        stack.reserve(20);
+    (*l).stack.base = (*l).stack.buf.add(callee_base);
+    if (*l).stack.spare_capacity() < 20 {
+        (*l).stack.grow_by(20);
     }
     sync_roots(l);
     let previous_host = vm(l).enter_direct_c_call(handle);
@@ -4165,7 +4463,7 @@ unsafe fn pcall_direct_c(
         }
     }
     vm(l).leave_direct_c_call(previous_host);
-    (*l).base = old_base;
+    (*l).stack.base = (*l).stack.buf.add(old_base_off);
     (*l).call_depth -= 1;
     (*l).current = old_current;
     match old_close {
@@ -4186,11 +4484,10 @@ unsafe fn pcall_direct_c(
         };
         let take = count_u.min(wanted);
         let first = top - count_u;
-        let stack = &mut (*l).stack;
-        if stack.capacity() < start + wanted {
-            stack.reserve(start + wanted - stack.len());
+        if (*l).stack.cap() < start + wanted {
+            (*l).stack.grow_by(start + wanted - top);
         }
-        let ptr = stack.as_mut_ptr();
+        let ptr = (*l).stack.buf;
         // Drop anything outside the kept results `[first .. first + take]`.
         drop_slice_fast(ptr.add(start), first - start);
         drop_slice_fast(ptr.add(first + take), top - (first + take));
@@ -4198,15 +4495,16 @@ unsafe fn pcall_direct_c(
         for i in take..wanted {
             ptr.add(start + i).write(Value::Nil);
         }
-        stack.set_len(start + wanted);
+        (*l).stack.top = ptr.add(start + wanted);
         return 0;
     }
     let error_obj = if top > callee_base {
-        (*l).stack.pop().unwrap_or(Value::Nil)
+        (*l).stack.top = (*l).stack.top.sub(1);
+        (*l).stack.top.read()
     } else {
         Value::Nil
     };
-    truncate_stack_fast(&mut (*l).stack, start);
+    (*l).stack.truncate_fast(start);
     let error: VmError = if status == 4 {
         RuntimeError::memory_error().into()
     } else {
@@ -4253,7 +4551,7 @@ unsafe fn absolute(l: *mut lua_State, index: c_int) -> c_int {
     if index > 0 || index <= REGISTRY {
         index
     } else {
-        ((*l).stack.len() - (*l).base) as c_int + index + 1
+        (*l).stack.frame_len() as c_int + index + 1
     }
 }
 /// Pushes the value of the field `key` of the value at `index`, following `__index`:
@@ -4315,8 +4613,7 @@ pub unsafe extern "C" fn oxi_setfield(
         ) && rt(l).capi_overwrite_scalar(table, name, top)
         {
             // SAFETY: the top is a scalar, which owns nothing to drop.
-            let stack = &mut state(l).stack;
-            stack.set_len(stack.len() - 1);
+            (*l).stack.top = (*l).stack.top.sub(1);
             return 0;
         }
         let name = name.clone();
@@ -4646,7 +4943,7 @@ unsafe fn park_continuation(
 ) -> Result<Value, VmError> {
     let mut record = Box::new(Continuation {
         state: l,
-        stack: (&(*l).stack)[(*l).base..].to_vec(),
+        stack: (*l).stack.frame_slice().to_vec(),
         current: (*l).current,
         close_slots: (*l).close_slots.clone(),
         context,
@@ -4700,10 +4997,18 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
         }
         let main = main_state(l);
         let old_vm = (*main).vm;
-        (*main).vm = vm_ref;
-        let old_base = (*l).base;
+        let old_rt = (*main).runtime;
+        let vm_ptr = ptr::from_mut(vm_ref);
+        let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
+        (*main).vm = vm_ptr;
+        (*main).runtime = rt_ptr;
+        let old_l_vm = (*l).vm;
+        let old_l_rt = (*l).runtime;
+        (*l).vm = vm_ptr;
+        (*l).runtime = rt_ptr;
+        let old_base_off = (*l).stack.base_offset();
         let old_len = (*l).stack.len();
-        (*l).base = old_len;
+        (*l).stack.base = (*l).stack.top;
         (*l).call_depth += 1;
         (*l).stack.extend_from_slice(&record.stack);
         let old_current = std::mem::replace(&mut (*l).current, record.current);
@@ -4736,7 +5041,7 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
                 }
             }
         }
-        (*l).stack.extend(resumed);
+        (*l).stack.extend_from_vec(resumed);
         (*l).context = (status, record.context);
         sync_roots(l);
         let mut count = 0;
@@ -4752,10 +5057,11 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
                 result = error_status(l, failure);
             }
         }
-        let frame_len = (*l).stack.len() - old_len;
+        let frame_len = (*l).stack.frame_len();
         let returned =
             if (result == 0 || result == 1) && count >= 0 && count as usize <= frame_len {
-                let values = (&(*l).stack)[(*l).stack.len() - count as usize..].to_vec();
+                let first_ptr = (*l).stack.top.sub(count as usize);
+                let values = std::slice::from_raw_parts(first_ptr, count as usize).to_vec();
                 if result == 1 {
                     match (*l).pending_continuation.take() {
                         Some(next) => Err(request_continuation(vm_ref, l, values, next)),
@@ -4774,7 +5080,7 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
                 .into())
             };
         (*l).stack.truncate(old_len);
-        (*l).base = old_base;
+        (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).call_depth -= 1;
         (*l).current = old_current;
         (*l).close_slots = old_close;
@@ -4784,7 +5090,10 @@ fn resume_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
         shared(l)
             .continuations
             .retain(|record| ptr::from_ref(record.as_ref()) as u64 != token);
+        (*l).vm = old_l_vm;
+        (*l).runtime = old_l_rt;
         (*main).vm = old_vm;
+        (*main).runtime = old_rt;
         returned
     }
 }
@@ -4866,9 +5175,8 @@ unsafe fn callk(
     } else {
         None
     };
-    let base = (*l).base;
     let len = (*l).stack.len();
-    if nargs < 0 || len - base < nargs as usize + 1 {
+    if nargs < 0 || (*l).stack.frame_len() < nargs as usize + 1 {
         return failure(l, "invalid argument count");
     }
     let mut arguments = (*l).stack.split_off(len - nargs as usize - 1);
@@ -4879,15 +5187,16 @@ unsafe fn callk(
             if nresults >= 0 {
                 results.resize(nresults as usize, Value::Nil);
             }
-            (*l).stack.extend(results);
+            (*l).stack.extend_from_vec(results);
             0
         }
         Err(VmError::Yield(values)) => {
             match park_continuation(l, ctx, k, true, nresults, handler) {
                 Ok(continuation) => {
                     (*l).pending_continuation = Some(continuation);
-                    (*l).stack.truncate((*l).base);
-                    (*l).stack.extend(values);
+                    let base_off = (*l).stack.base_offset();
+                    (*l).stack.truncate(base_off);
+                    (*l).stack.extend_from_vec(values);
                     1
                 }
                 Err(error) => {
@@ -4994,7 +5303,7 @@ pub unsafe extern "C" fn oxi_gettable(l: *mut lua_State, i: c_int) -> c_int {
         if let Some(found) = hit {
             let found = found.clone();
             // The top slot held the key, which the assignment drops.
-            *state(l).stack.last_mut().unwrap() = found;
+            *(*l).stack.top.sub(1) = found;
             return 0;
         }
     }
@@ -5041,8 +5350,7 @@ pub unsafe extern "C" fn oxi_settable(l: *mut lua_State, i: c_int) -> c_int {
 /// The `__concat` metamethod may run Lua code and re-enter C callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_concat(l: *mut lua_State, n: c_int) -> c_int {
-    let base = (*l).base;
-    if n < 0 || n as usize > (*l).stack.len() - base {
+    if n < 0 || n as usize > (*l).stack.frame_len() {
         return failure(l, "invalid concat count");
     }
     if n == 0 {
@@ -5050,7 +5358,7 @@ pub unsafe extern "C" fn oxi_concat(l: *mut lua_State, n: c_int) -> c_int {
         return 0;
     }
     let start = (*l).stack.len() - n as usize;
-    let values = state(l).stack.split_off(start);
+    let values = (*l).stack.split_off(start);
     let mut combined = values.last().cloned().unwrap();
     for value in values[..values.len() - 1].iter().rev() {
         match operator_call(l, "a .. b", vec![value.clone(), combined]) {
@@ -5520,12 +5828,12 @@ pub unsafe extern "C" fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: 
         "cannot move values between independent states"
     );
     assert!(
-        n >= 0 && n as usize <= (*from).stack.len() - (*from).base,
+        n >= 0 && n as usize <= (*from).stack.frame_len(),
         "invalid move count"
     );
     let start = (*from).stack.len() - n as usize;
-    let values = state(from).stack.split_off(start);
-    state(to).stack.extend(values);
+    let values = (*from).stack.split_off(start);
+    (*to).stack.extend_from_vec(values);
 }
 /// Yields `nresults` values from the running C callback or hook.
 ///
@@ -5534,7 +5842,7 @@ pub unsafe extern "C" fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: 
 /// `l` must be a live `lua_State` inside a C callback or hook of a coroutine that may yield, with `nresults` values on its stack.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_yield(l: *mut lua_State, nresults: c_int) -> c_int {
-    if nresults < 0 || nresults as usize > (*l).stack.len() - (*l).base {
+    if nresults < 0 || nresults as usize > (*l).stack.frame_len() {
         return failure(l, "invalid yield result count");
     }
     if (*l).current.is_none() && !(*l).in_hook {
@@ -5556,7 +5864,7 @@ pub unsafe extern "C" fn oxi_yield(l: *mut lua_State, nresults: c_int) -> c_int 
 /// The resume runs Lua code and may re-enter C callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_resume(l: *mut lua_State, nargs: c_int) -> c_int {
-    if nargs < 0 || nargs as usize > (*l).stack.len() - (*l).base {
+    if nargs < 0 || nargs as usize > (*l).stack.frame_len() {
         return failure(l, "invalid argument count");
     }
     sync_roots(l);
@@ -5577,7 +5885,7 @@ pub unsafe extern "C" fn oxi_resume(l: *mut lua_State, nargs: c_int) -> c_int {
         return failure(l, message);
     }
     let start = (*l).stack.len() - nargs as usize;
-    let arguments = state(l).stack.split_off(start);
+    let arguments = (*l).stack.split_off(start);
     let result = if matches!(status, Ok(HostCoroutineStatus::New)) && (*l).entry_pending {
         (*l).entry_pending = false;
         let function = pop(l);
@@ -5585,14 +5893,15 @@ pub unsafe extern "C" fn oxi_resume(l: *mut lua_State, nargs: c_int) -> c_int {
     } else {
         vm(l).resume_host_coroutine(thread, arguments)
     };
+    let base_off = (*l).stack.base_offset();
     match result {
         Ok(mut values) => {
             let success = matches!(values.first(), Some(Value::Boolean(true)));
             if !values.is_empty() {
                 values.remove(0);
             }
-            (*l).stack.truncate((*l).base);
-            (*l).stack.extend(values);
+            (*l).stack.truncate(base_off);
+            (*l).stack.extend_from_vec(values);
             (*l).status = if !success {
                 2
             } else if matches!(
@@ -5606,7 +5915,7 @@ pub unsafe extern "C" fn oxi_resume(l: *mut lua_State, nargs: c_int) -> c_int {
         }
         Err(error) => {
             (*l).status = failure_status(&error);
-            (*l).stack.truncate((*l).base);
+            (*l).stack.truncate(base_off);
             (*l).stack.push(error_value(l, error));
         }
     }
@@ -6143,7 +6452,7 @@ pub unsafe extern "C" fn oxi_toclose(l: *mut lua_State, index: c_int) -> c_int {
     let Some(abs_slot) = slot(l, index) else {
         return failure(l, "invalid close slot");
     };
-    let rel_slot = abs_slot - (*l).base;
+    let rel_slot = abs_slot - (*l).stack.base_offset();
     if (*l)
         .close_slots
         .last()
@@ -6151,7 +6460,7 @@ pub unsafe extern "C" fn oxi_toclose(l: *mut lua_State, index: c_int) -> c_int {
     {
         return failure(l, "invalid close slot order");
     }
-    let value = state(l).stack[abs_slot].clone();
+    let value = (*(*l).stack.buf.add(abs_slot)).clone();
     if value.is_truthy() {
         let closer = rt(l)
             .raw_metatable(&value)
@@ -6184,8 +6493,12 @@ unsafe fn close_slots(
         .is_some_and(|&slot| slot >= threshold)
     {
         let rel_slot = (*l).close_slots.pop().unwrap();
-        let abs_slot = (*l).base + rel_slot;
-        let value = state(l).stack.get(abs_slot).cloned().unwrap_or(Value::Nil);
+        let value = (*l)
+            .stack
+            .frame_slice()
+            .get(rel_slot)
+            .cloned()
+            .unwrap_or(Value::Nil);
         if value.is_truthy() {
             let closer = rt(l)
                 .raw_metatable(&value)?
@@ -6210,12 +6523,12 @@ pub unsafe extern "C" fn oxi_closeslot(l: *mut lua_State, index: c_int) -> c_int
     let Some(abs_slot) = slot(l, index) else {
         return failure(l, "invalid close slot");
     };
-    let rel_slot = abs_slot - (*l).base;
+    let rel_slot = abs_slot - (*l).stack.base_offset();
     if (*l).close_slots.last() != Some(&rel_slot) {
         return failure(l, "no variable to close at given level");
     }
     let result = close_slots(l, rel_slot, Value::Nil);
-    state(l).stack[abs_slot] = Value::Nil;
+    *(*l).stack.base.add(rel_slot) = Value::Nil;
     match result {
         Ok(()) => 0,
         Err(error) => error_status(l, error),
@@ -6229,17 +6542,16 @@ pub unsafe extern "C" fn oxi_closeslot(l: *mut lua_State, index: c_int) -> c_int
 /// Closers may run Lua code; on failure the stack is truncated to `index`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_settop(l: *mut lua_State, index: c_int) -> c_int {
-    let base = (*l).base;
     let size = if index >= 0 {
         index as isize
     } else {
-        ((*l).stack.len() - base) as isize + index as isize + 1
+        (*l).stack.frame_len() as isize + index as isize + 1
     };
     if size < 0 {
         return failure(l, "invalid stack index");
     }
     let rel_size = size as usize;
-    let abs_size = base + rel_size;
+    let abs_size = (*l).stack.base_offset() + rel_size;
     if (*l).close_slots.is_empty() {
         // No pending to-be-closed slot: the call is a plain resize.
         resize_stack(l, abs_size);
@@ -6265,7 +6577,6 @@ pub unsafe extern "C" fn oxi_settop(l: *mut lua_State, index: c_int) -> c_int {
 unsafe fn reset_thread(l: *mut lua_State) -> c_int {
     let result = vm(l).reset_host_coroutine((*l).thread);
     (*l).stack.clear();
-    (*l).base = 0;
     (*l).pending_continuation = None;
     (*l).close_slots.clear();
     (*l).entry_pending = false;
@@ -6530,21 +6841,33 @@ fn hook_callback(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
     unsafe {
         let main = token as *mut lua_State;
         let old_vm = (*main).vm;
-        (*main).vm = vm_ref;
+        let old_rt = (*main).runtime;
+        let vm_ptr = ptr::from_mut(vm_ref);
+        let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
+        (*main).vm = vm_ptr;
+        (*main).runtime = rt_ptr;
         let l = vm_ref
             .current_coroutine()
             .map_or(main, |thread| thread_state(main, thread));
         if l.is_null() {
             (*main).vm = old_vm;
+            (*main).runtime = old_rt;
             return Err(RuntimeError::memory_error().into());
         }
+        let old_l_vm = (*l).vm;
+        let old_l_rt = (*l).runtime;
+        (*l).vm = vm_ptr;
+        (*l).runtime = rt_ptr;
         let Some(hook) = (*l).hook else {
+            (*l).vm = old_l_vm;
+            (*l).runtime = old_l_rt;
             (*main).vm = old_vm;
+            (*main).runtime = old_rt;
             return Ok(Vec::new());
         };
-        let old_base = (*l).base;
+        let old_base_off = (*l).stack.base_offset();
         let old_len = (*l).stack.len();
-        (*l).base = old_len;
+        (*l).stack.base = (*l).stack.top;
         (*l).call_depth += 1;
         let mut debug: lua_Debug = std::mem::zeroed();
         debug.event = match args.first() {
@@ -6596,10 +6919,13 @@ fn hook_callback(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Valu
             })
         };
         (*l).stack.truncate(old_len);
-        (*l).base = old_base;
+        (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).call_depth -= 1;
         sync_roots(l);
+        (*l).vm = old_l_vm;
+        (*l).runtime = old_l_rt;
         (*main).vm = old_vm;
+        (*main).runtime = old_rt;
         result
     }
 }
@@ -6791,24 +7117,35 @@ fn close_native(vm_ref: &mut Vm, token: u64, args: &[Value]) -> Result<Vec<Value
         }
         let main = main_state(l);
         let old_vm = (*main).vm;
-        (*main).vm = vm_ref;
-        let old_base = (*l).base;
+        let old_rt = (*main).runtime;
+        let vm_ptr = ptr::from_mut(vm_ref);
+        let rt_ptr = ptr::from_mut(vm_ref.runtime_mut());
+        (*main).vm = vm_ptr;
+        (*main).runtime = rt_ptr;
+        let old_l_vm = (*l).vm;
+        let old_l_rt = (*l).runtime;
+        (*l).vm = vm_ptr;
+        (*l).runtime = rt_ptr;
+        let old_base_off = (*l).stack.base_offset();
         let old_len = (*l).stack.len();
-        (*l).base = old_len;
+        (*l).stack.base = (*l).stack.top;
         (*l).stack.extend_from_slice(&record.stack);
         let current = std::mem::replace(&mut (*l).current, record.current);
         let slots = std::mem::replace(&mut (*l).close_slots, record.close_slots.clone());
         sync_roots(l);
         let result = close_slots(l, 0, args.first().cloned().unwrap_or(Value::Nil));
         (*l).stack.truncate(old_len);
-        (*l).base = old_base;
+        (*l).stack.base = (*l).stack.buf.add(old_base_off);
         (*l).current = current;
         (*l).close_slots = slots;
         sync_roots(l);
         shared(l)
             .continuations
             .retain(|record| ptr::from_ref(record.as_ref()) as u64 != token);
+        (*l).vm = old_l_vm;
+        (*l).runtime = old_l_rt;
         (*main).vm = old_vm;
+        (*main).runtime = old_rt;
         result.map(|()| Vec::new())
     }
 }
@@ -6868,9 +7205,8 @@ pub unsafe extern "C" fn lua_getlocal(
     }
     let level = debug_level(ar);
     if level == 0 && (*l).current.is_some() {
-        let base = (*l).base;
-        if n > 0 && n as usize <= (*l).stack.len() - base {
-            let value = state(l).stack[base + n as usize - 1].clone();
+        if n > 0 && n as usize <= (*l).stack.frame_len() {
+            let value = (*(*l).stack.base.add(n as usize - 1)).clone();
             push(l, value);
             return if cfg!(any(feature = "lua54", feature = "lua55")) {
                 c"(C temporary)".as_ptr()
@@ -6911,9 +7247,8 @@ pub unsafe extern "C" fn lua_setlocal(
     }
     let level = debug_level(ar);
     if level == 0 && (*l).current.is_some() {
-        let base = (*l).base;
-        if n > 0 && n as usize <= (*l).stack.len() - base {
-            state(l).stack[base + n as usize - 1] = value;
+        if n > 0 && n as usize <= (*l).stack.frame_len() {
+            *(*l).stack.base.add(n as usize - 1) = value;
             return if cfg!(any(feature = "lua54", feature = "lua55")) {
                 c"(C temporary)".as_ptr()
             } else {

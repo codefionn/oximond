@@ -1203,6 +1203,59 @@ impl Vm {
         Ok(())
     }
 
+    /// Number of values currently held in the VM's reusable host-return buffer.
+    #[inline(always)]
+    #[must_use]
+    pub fn host_returned_len(&self) -> usize {
+        self.host_returned.len()
+    }
+
+    /// Moves the results left by [`Self::call_value_to_host_buf`] directly into
+    /// uninitialized storage at `dst` (truncating or nil-padding to `wanted`
+    /// when `Some`), keeping the internal buffer's allocation for the next call.
+    /// Returns the number of values written to `dst`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be writable for `wanted.unwrap_or(self.host_returned_len())`
+    /// values.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub unsafe fn move_host_returned_into(
+        &mut self,
+        dst: *mut Value,
+        wanted: Option<usize>,
+    ) -> usize {
+        let len = self.host_returned.len();
+        let src = self.host_returned.as_mut_ptr();
+        match wanted {
+            Some(wanted) => {
+                let take = len.min(wanted);
+                // SAFETY: caller guarantees `dst` has room for `wanted` values;
+                // ownership of `src[..take]` moves to `dst[..take]`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, dst, take);
+                    for i in take..len {
+                        std::ptr::drop_in_place(src.add(i));
+                    }
+                    self.host_returned.set_len(0);
+                    for i in take..wanted {
+                        dst.add(i).write(Value::Nil);
+                    }
+                }
+                wanted
+            }
+            None => {
+                // SAFETY: caller guarantees `dst` has room for `len` values.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, dst, len);
+                    self.host_returned.set_len(0);
+                }
+                len
+            }
+        }
+    }
+
     /// Moves the results left by [`Self::call_value_to_host_buf`] into `out`
     /// (truncating or nil-padding to `wanted` when `Some`), keeping the
     /// internal buffer's allocation for the next call.
