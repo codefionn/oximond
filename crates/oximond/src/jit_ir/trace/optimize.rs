@@ -650,9 +650,11 @@ type Pass<'p> = &'p dyn Fn(&mut Draft<'_>, &mut OptimizeStats);
 /// place, and the draft is finished once, after the last pass.
 ///
 /// `always_rebuild` runs the pipeline as it once ran: each pass gets a draft
-/// of its own, built from the finished trace of the pass before it. It is
-/// the reference the single-draft pipeline is checked against, by the tests
-/// and, for every trace, by debug builds. `check_input` verifies `ir` first
+/// of its own, built from the finished trace of the pass before it, and the
+/// rounds run every pass until a whole round changes nothing
+/// ([`run_passes`] with `full_rounds`). It is the reference the single-draft
+/// pipeline and its shorter rounds are checked against, by the tests and, for
+/// every trace, by debug builds. `check_input` verifies `ir` first
 /// and returns it unchanged when it does not verify.
 fn optimize_pipeline(
     ir: &TraceIr,
@@ -697,6 +699,7 @@ fn optimize_pipeline(
             has_loads,
             has_concat_len,
             has_slices,
+            true,
             &mut |name, pass| {
                 let mut local = OptimizeStats::default();
                 let mut draft = Draft::new(&current);
@@ -727,6 +730,7 @@ fn optimize_pipeline(
             has_loads,
             has_concat_len,
             has_slices,
+            false,
             &mut |name, pass| {
                 let mut local = OptimizeStats::default();
                 icount(name, || pass(&mut draft, &mut local));
@@ -773,12 +777,23 @@ fn icount<T>(name: &'static str, run: impl FnOnce() -> T) -> T {
 
 /// The passes of `options.level` in order, each handed to `step`, which
 /// returns how many changes the pass counted.
+///
+/// The rounds of the optimized level skip work: copy elimination runs in the
+/// first round only, the string sinking passes only on a trace that holds
+/// their operations, and the rounds end once load forwarding, value
+/// numbering and string sinking changed nothing, whatever constant folding
+/// and guard elimination did. Nobody has proved from the pass code that the
+/// skipped passes would have changed nothing. `full_rounds` runs the rounds
+/// without any of that, every pass in every round until a whole round changes
+/// nothing, and [`optimize_pipeline`] holds every trace a debug build
+/// optimizes against it: the trace and the counts have to be the same.
 fn run_passes(
     options: &OptimizeOptions,
     writes: &TreeWrites,
     has_loads: bool,
     has_concat_len: bool,
     has_slices: bool,
+    full_rounds: bool,
     step: &mut dyn FnMut(&'static str, Pass<'_>) -> u32,
 ) {
     let sink = |draft: &mut Draft<'_>, stats: &mut OptimizeStats| {
@@ -801,7 +816,25 @@ fn run_passes(
             // never on a trace without table loads, and not again after a
             // round in which it removed nothing.
             let mut forward = options.memory && has_loads;
-            for round in 0..MAX_ROUNDS {
+            for _ in 0..if full_rounds { MAX_ROUNDS } else { 0 } {
+                let mut changes = 0;
+                changes += step("copy-elimination", &eliminate_copies_in);
+                changes += step("constant-folding", &fold_constants_in);
+                changes += step("guard-elimination", &eliminate_guards_in);
+                if forward {
+                    let removed = step("load-forwarding", &forward_loads_in);
+                    forward = removed != 0;
+                    changes += removed;
+                }
+                changes += step("value-numbering", &number_values_in);
+                changes += step("concat-length", &sink_concat_lengths_in);
+                changes += step("substrings", &sink);
+                changes += step("dead-code", &eliminate_dead_code_in);
+                if changes == 0 {
+                    break;
+                }
+            }
+            for round in 0..if full_rounds { 0 } else { MAX_ROUNDS } {
                 if round == 0 {
                     // Copy elimination runs first on round 0; later passes
                     // rewrite via `Draft::replace` without creating new `Move`s.
