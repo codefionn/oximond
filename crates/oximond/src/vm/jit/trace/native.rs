@@ -11210,7 +11210,7 @@ pub(super) struct ResumeHost {
     pub(super) row_versions: Vec<Option<(TableHandle, u32)>>,
     /// Per-binding `table.version` recorded at entry or last refresh, so
     /// `refresh_bindings` skips unchanged single-table bindings in O(1).
-    pub(super) binding_versions: Vec<Option<u32>>,
+    pub(super) binding_versions: Vec<Option<(TableHandle, u32)>>,
 }
 
 /// How many tables a run of a trace that makes tables may make before it
@@ -12614,9 +12614,99 @@ impl<'a> RunTables<'a> {
         self.layout_moved = crate::runtime::table_key_layout() != self.layout_seen;
         self.version_safe = version_safe;
         self.cells_changed = cells_changed;
-        space.refill(lanes, self);
+        if version_safe && self.control.is_none() {
+            let limit = lanes.min(space.lanes).min(space.filled.len());
+            let fields = space.fields;
+            let words = fields - usize::from(space.masked && fields != 0);
+            let mut lane = 0;
+            while lane < limit {
+                let miss = {
+                    let filled = &space.filled[..limit];
+                    let bank = self.bank();
+                    let row_versions = self
+                        .resume
+                        .as_ref()
+                        .and_then(|state| state.host.as_ref())
+                        .map_or(&[][..], |host| host.row_versions.as_slice());
+                    let runtime = self.runtime();
+                    let mut miss = None;
+                    while lane < limit {
+                        // SAFETY: `lane < limit <= filled.len()` and `limit <= bank.len()`.
+                        if !unsafe { *filled.get_unchecked(lane) } {
+                            lane += 1;
+                            continue;
+                        }
+                        match unsafe { bank.get_unchecked(lane) } {
+                            Value::Table(table) => {
+                                if let Some(Some((recorded, version))) = row_versions.get(lane)
+                                    && *recorded == *table
+                                    && runtime.table_version(*table) == Some(*version)
+                                {
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        let start = lane * fields;
+                                        let row = &space.rows[start..start + words];
+                                        let check_fields = self.fields.len().min(row.len());
+                                        let mut fresh = vec![0; check_fields];
+                                        let ok = runtime.table_native_row(
+                                            *table,
+                                            self.fields,
+                                            self.hints(),
+                                            &mut fresh,
+                                            self.meta_field,
+                                        );
+                                        debug_assert!(
+                                            ok.is_ok()
+                                                && fresh
+                                                    .iter()
+                                                    .zip(&row[..check_fields])
+                                                    .all(|(fresh, kept)| {
+                                                        fresh == kept || *kept == 0
+                                                    }),
+                                            "a version-kept row is one a fill gives, or zero where it is not"
+                                        );
+                                    }
+                                    lane += 1;
+                                    continue;
+                                }
+                            }
+                            Value::Closure(_) if !cells_changed => {
+                                lane += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        miss = Some(lane);
+                        break;
+                    }
+                    miss
+                };
+                let Some(miss_lane) = miss else {
+                    break;
+                };
+                self.refill_version_miss(space, miss_lane, fields, words);
+                lane = miss_lane + 1;
+            }
+        } else {
+            space.refill(lanes, self);
+        }
         // Every row is now one of the tables as they stand.
         self.layout_seen = crate::runtime::table_key_layout();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_version_miss(
+        &mut self,
+        space: &mut crate::jit::TraceTableSpace,
+        lane: usize,
+        fields: usize,
+        words: usize,
+    ) {
+        let start = lane * fields;
+        if !self.row_holds(lane, &space.rows[start..start + words]) {
+            space.refill_lane(lane, self);
+        }
     }
 
     /// Fills the row of `lane`, a table the run met after it began (the
@@ -12684,18 +12774,33 @@ impl<'a> RunTables<'a> {
         self.refill_rows(version_safe, cells_changed);
     }
 
-    /// Snapshots each single-table binding's current `Table::version` on
+    /// Snapshots each single-table binding's `(TableHandle, Table::version)` on
     /// `ResumeHost::binding_versions` at trace entry.
     fn record_binding_versions(&mut self) {
+        use crate::jit_ir::trace::BindingKind;
         let count = self.kinds.len().min(self.plans.len());
         if count == 0 {
             return;
         }
         let mut versions = Vec::with_capacity(count);
         for index in 0..count {
-            let version = self
-                .bound_table(index)
-                .and_then(|table| self.runtime().table_version(table));
+            let single_table = matches!(
+                self.kinds[index].kind,
+                BindingKind::Array { .. }
+                    | BindingKind::Length { .. }
+                    | BindingKind::Header { .. }
+                    | BindingKind::Hash
+                    | BindingKind::NoMetatable
+                    | BindingKind::Field { depth: 0, .. }
+                    | BindingKind::Callee { depth: 0, .. }
+                    | BindingKind::StringField { depth: 0, .. }
+            );
+            let version = if single_table {
+                self.bound_table(index)
+                    .and_then(|table| self.runtime().table_version(table).map(|v| (table, v)))
+            } else {
+                None
+            };
             versions.push(version);
         }
         if let Some(host) = self.resume.as_mut().and_then(|state| state.host.as_mut()) {
@@ -12721,6 +12826,17 @@ impl<'a> RunTables<'a> {
         if words.is_null() || count == 0 {
             return true;
         }
+        if version_safe
+            && let Some(host) = self.resume.as_ref().and_then(|state| state.host.as_ref())
+            && host.binding_versions.len() == count
+        {
+            let runtime = self.runtime();
+            if host.binding_versions.iter().all(|entry| {
+                matches!(entry, Some((table, seen)) if runtime.table_version(*table) == Some(*seen))
+            }) {
+                return true;
+            }
+        }
         // SAFETY: as in `rewrite_bindings`.
         let words = unsafe { std::slice::from_raw_parts_mut(words, count) };
         let mut counted: Vec<TableHandle> = Vec::new();
@@ -12737,19 +12853,15 @@ impl<'a> RunTables<'a> {
                     | BindingKind::Callee { depth: 0, .. }
                     | BindingKind::StringField { depth: 0, .. }
             );
-            if version_safe && single_table {
-                if let Some(table) = self.bound_table(index)
-                    && let Some(current) = self.runtime().table_version(table)
-                {
-                    let seen = self
-                        .resume
-                        .as_ref()
-                        .and_then(|state| state.host.as_ref())
-                        .and_then(|host| host.binding_versions.get(index).copied().flatten());
-                    if seen == Some(current) {
-                        continue;
-                    }
-                }
+            if version_safe
+                && let Some((table, seen)) = self
+                    .resume
+                    .as_ref()
+                    .and_then(|state| state.host.as_ref())
+                    .and_then(|host| host.binding_versions.get(index).copied().flatten())
+                && self.runtime().table_version(table) == Some(seen)
+            {
+                continue;
             }
             match kinds[index].kind {
                 BindingKind::Array { .. } => {
@@ -12870,7 +12982,7 @@ impl<'a> RunTables<'a> {
                 && let Some(host) = self.resume.as_mut().and_then(|state| state.host.as_mut())
                 && let Some(slot) = host.binding_versions.get_mut(index)
             {
-                *slot = Some(current);
+                *slot = Some((table, current));
             }
         }
         for table in counted {

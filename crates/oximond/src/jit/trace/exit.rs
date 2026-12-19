@@ -1030,12 +1030,12 @@ pub trait TraceTables {
 /// Row storage for the tables of one run, reused from run to run.
 #[derive(Debug, Default)]
 pub struct TraceTableSpace {
-    rows: Vec<usize>,
+    pub(crate) rows: Vec<usize>,
     /// Lanes being listed, kept between runs.
     pub(crate) scratch: Vec<usize>,
     pub(crate) lengths: Vec<u32>,
     pub(crate) filled: Vec<bool>,
-    fields: usize,
+    pub(crate) fields: usize,
     /// Whether the last word of each row is its presence mask.
     pub(crate) masked: bool,
     /// The lanes a run may have.
@@ -1139,6 +1139,14 @@ impl TraceTableSpace {
             self.ensure_row(follower, tables);
         }
         self.followers = followers;
+    }
+
+    /// Refills a single lane whose existing row no longer holds.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refill_lane(&mut self, lane: usize, tables: &mut dyn TraceTables) {
+        self.filled[lane] = false;
+        self.ensure_row(lane, tables);
     }
 
     /// Fills every row of the first `lanes` lanes that is filled again
