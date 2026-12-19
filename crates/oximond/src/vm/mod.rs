@@ -489,7 +489,9 @@ pub struct Vm {
     /// kept for the next one. A host such as Luanti calls small Lua
     /// functions (`read_vector`) hundreds of thousands of times, and a fresh
     /// stack allocates and nils a register window per call and frees it
-    /// again.
+    /// again. Boxed, so a stack goes to its entry and comes back as one
+    /// pointer: a `CallStack` moved in and out of the vector is copied whole.
+    #[allow(clippy::vec_box)]
     spare_host_stacks: Vec<Box<CallStack>>,
     // Successful debugger local writes, including edits beneath host callbacks.
     local_mutation_epoch: u64,
@@ -1325,6 +1327,8 @@ impl Vm {
     /// niling and freeing one per call. The dead slots a returned stack keeps
     /// are the ones the fast loop already leaves behind between two calls on
     /// one stack (see [`CallStack`]): never read, rooted or exposed.
+    // The box is what the entry keeps: see `Self::spare_host_stacks`.
+    #[allow(clippy::unnecessary_box_returns)]
     #[inline(always)]
     fn take_spare_host_stack(&mut self) -> Box<CallStack> {
         self.spare_host_stacks
@@ -1364,7 +1368,7 @@ impl Vm {
                     return Ok(());
                 }
                 Ok(exit) => {
-                    let result = self.finish_host_fast_exit(&mut frames, exit);
+                    let result = self.finish_host_fast_exit(&mut frames, &exit);
                     self.recycle_host_stack(frames);
                     return result;
                 }
@@ -1400,7 +1404,7 @@ impl Vm {
     fn finish_host_fast_exit(
         &mut self,
         frames: &mut CallStack,
-        exit: crate::vm::fast_path::FastExit,
+        exit: &crate::vm::fast_path::FastExit,
     ) -> VmResult<()> {
         use crate::vm::fast_path::FastExit;
         match exit {

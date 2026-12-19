@@ -3733,7 +3733,7 @@ impl CallStack {
                 self.live = 0;
             } else {
                 self.drop_retired();
-                self.frames.truncate(0);
+                self.frames.clear();
                 self.live = 0;
             }
         }

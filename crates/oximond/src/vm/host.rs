@@ -1088,6 +1088,9 @@ impl Vm {
         }
     }
 
+    // By value: the snapshot ends here, so its drop stays in this cold
+    // function and out of the caller's path.
+    #[allow(clippy::needless_pass_by_value)]
     #[cold]
     #[inline(never)]
     fn apply_built_snapshot_locals(
@@ -1308,31 +1311,28 @@ impl Vm {
     ) -> usize {
         let len = self.host_returned.len();
         let src = self.host_returned.as_mut_ptr();
-        match wanted {
-            Some(wanted) => {
-                let take = len.min(wanted);
-                // SAFETY: caller guarantees `dst` has room for `wanted` values;
-                // ownership of `src[..take]` moves to `dst[..take]`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src, dst, take);
-                    for i in take..len {
-                        std::ptr::drop_in_place(src.add(i));
-                    }
-                    self.host_returned.set_len(0);
-                    for i in take..wanted {
-                        dst.add(i).write(Value::Nil);
-                    }
+        if let Some(wanted) = wanted {
+            let take = len.min(wanted);
+            // SAFETY: caller guarantees `dst` has room for `wanted` values;
+            // ownership of `src[..take]` moves to `dst[..take]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, dst, take);
+                for i in take..len {
+                    std::ptr::drop_in_place(src.add(i));
                 }
-                wanted
-            }
-            None => {
-                // SAFETY: caller guarantees `dst` has room for `len` values.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src, dst, len);
-                    self.host_returned.set_len(0);
+                self.host_returned.set_len(0);
+                for i in take..wanted {
+                    dst.add(i).write(Value::Nil);
                 }
-                len
             }
+            wanted
+        } else {
+            // SAFETY: caller guarantees `dst` has room for `len` values.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, dst, len);
+                self.host_returned.set_len(0);
+            }
+            len
         }
     }
 
@@ -1341,22 +1341,18 @@ impl Vm {
     /// internal buffer's allocation for the next call.
     #[inline]
     pub fn drain_host_returned_into(&mut self, out: &mut Vec<Value>, wanted: Option<usize>) {
-        match wanted {
-            Some(wanted) => {
-                let take = self.host_returned.len().min(wanted);
-                out.reserve(wanted);
-                for value in self.host_returned.drain(..take) {
-                    out.push(value);
-                }
-                if take < wanted {
-                    out.resize(out.len() + (wanted - take), Value::Nil);
-                }
-                self.host_returned.clear();
+        if let Some(wanted) = wanted {
+            let take = self.host_returned.len().min(wanted);
+            out.reserve(wanted);
+            for value in self.host_returned.drain(..take) {
+                out.push(value);
             }
-            None => {
-                out.reserve(self.host_returned.len());
-                out.extend(self.host_returned.drain(..));
+            if take < wanted {
+                out.resize(out.len() + (wanted - take), Value::Nil);
             }
+            self.host_returned.clear();
+        } else {
+            out.append(&mut self.host_returned);
         }
     }
 

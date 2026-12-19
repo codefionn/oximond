@@ -1699,13 +1699,13 @@ unsafe fn pop_number(l: *mut lua_State) -> Option<Value> {
         return None;
     }
     let below = top.sub(1);
-    match &*below {
-        &Value::Number(x) => {
+    match *below {
+        Value::Number(x) => {
             // SAFETY: the slot holds a number, which owns nothing to drop.
             (*l).stack.top = below;
             Some(Value::Number(x))
         }
-        &Value::Integer(x) => {
+        Value::Integer(x) => {
             (*l).stack.top = below;
             Some(Value::Integer(x))
         }
@@ -2429,6 +2429,8 @@ unsafe fn host_call_direct(
     }
 }
 
+// The cold half of `host_call_direct`, which hands over its whole state.
+#[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 unsafe fn host_call_direct_abnormal(
@@ -4680,6 +4682,16 @@ unsafe fn oxi_pcall_general(
     }
 }
 
+/// Calls the function below its `nargs` arguments in protected mode: the
+/// body of `lua_pcall`. Returns 0 with `nresults` results in their place, or
+/// an error status with the error object, which the message handler at
+/// `errfunc` saw first when `errfunc` is not 0.
+///
+/// # Safety
+///
+/// `l` must be a live `lua_State` with the function and its `nargs` arguments on top of its stack.
+/// `errfunc` must be 0 or the index of a value on that stack.
+/// The call runs Lua code and may re-enter C callbacks on `l`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_pcall(
     l: *mut lua_State,
